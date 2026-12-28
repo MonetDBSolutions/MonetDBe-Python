@@ -1,0 +1,67 @@
+Forget the BATs of the query log when the server stops
+
+They are looked up only once, so with an embedded server that is started again the
+query log used memory of the previous one. This also overflowed commitlist.
+
+--- a/monetdb5/modules/mal/querylog.c
++++ b/monetdb5/modules/mal/querylog.c
+@@ -230,6 +230,31 @@
+ 	cleanup(QLOG_calls_iowait);
+ }
+ 
++/* called when the server stops: the BATs don't survive that, so an embedded
++ * server that is started again needs to look them up again */
++void
++QLOGreset(void)
++{
++	BAT **bats[] = {
++		&QLOG_cat_id, &QLOG_cat_user, &QLOG_cat_defined, &QLOG_cat_query,
++		&QLOG_cat_pipe, &QLOG_cat_plan, &QLOG_cat_mal, &QLOG_cat_optimize,
++		&QLOG_calls_id, &QLOG_calls_start, &QLOG_calls_stop,
++		&QLOG_calls_arguments, &QLOG_calls_tuples, &QLOG_calls_exec,
++		&QLOG_calls_result, &QLOG_calls_cpuload, &QLOG_calls_iowait,
++	};
++
++	MT_lock_set(&QLOGlock);
++	for (size_t i = 0; i < sizeof(bats) / sizeof(bats[0]); i++) {
++		BBPreclaim(*bats[i]);
++		*bats[i] = NULL;
++	}
++	committop = 1;
++	QLOG_init = false;
++	QLOGtrace = false;
++	QLOGthreshold = 0;
++	MT_lock_unset(&QLOGlock);
++}
++
+ static str
+ _initQlog(void)
+ {
+--- a/monetdb5/modules/mal/querylog.h
++++ b/monetdb5/modules/mal/querylog.h
+@@ -15,6 +15,7 @@
+ #include "mal.h"
+ #include "mal_interpreter.h"
+ 
++mal_export void QLOGreset(void);
+ mal_export str QLOGcatalog(BAT **r);
+ mal_export str QLOGcalls(BAT **r);
+ mal_export str QLOGenable(void *ret);
+--- a/tools/monetdbe/monetdbe.c
++++ b/tools/monetdbe/monetdbe.c
+@@ -33,6 +33,7 @@
+ #include "mapi.h"
+ #include "monetdbe_mapi.h"
+ #include "remote.h"
++#include "querylog.h"
+ #include "sql.h"
+ #include "sql_result.h"
+ #include "mutils.h"
+@@ -606,6 +607,7 @@
+ monetdbe_shutdown_internal(void) // Call this function always inside the embedded_lock
+ {
+ 	if (monetdbe_embedded_initialized && (open_dbs == 0)) {
++		QLOGreset();
+ 		malEmbeddedReset();
+ 		monetdbe_embedded_initialized = false;
+ 		if (monetdbe_embedded_url)

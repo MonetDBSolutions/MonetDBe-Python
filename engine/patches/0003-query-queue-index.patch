@@ -1,0 +1,19 @@
+Reset the index in the query queue after a restart
+
+The queue grows if there are multiple clients. After a restart it is small again, but the static variable that contains
+the position still pointed to the end of the old queue, which results in a crash.
+
+diff --git a/monetdb5/mal/mal_runtime.c b/monetdb5/mal/mal_runtime.c
+index b1e4ca3..fe0909c 100644
+--- a/monetdb5/mal/mal_runtime.c
++++ b/monetdb5/mal/mal_runtime.c
+@@ -237,6 +237,9 @@ runtimeProfileInit(Client cntxt, MalBlkPtr mb, MalStkPtr stk)
+ 		for (i = qsize - MAL_MAXCLIENTS; i < qsize; i++)
+ 			clearQRYqueue(i);
+ 	}
++	// the queue might be smaller than it was before a restart of the server
++	if (qlast >= qsize)
++		qlast = 0;
+ 	// add new invocation
+ 	for (i = 0; i < qsize; i++) {
+ 		size_t j = qlast;
