@@ -40,13 +40,14 @@ The following functionality is not supported by MonetDB/e or contains syntax/sem
 
 - SQLite works with a single file / archive, MonetDB/e works with a directory/folder.
 - SQLite is based on manifest typing, MonetDB/e on rigid types.
-- SQLite allows current access to the same local database using file-based locking?
+- A database can only be used by one process at a time, and a process can only use one database at a time.
 - No cross platform data exchange format (big- little- endians)
 - `Thread safety <https://www.sqlite.org/threadsafe.html>`_ no specific control.
 - `Copy statement <https://www.uniplot.de/documents/en/src/articles/SQLite.html#copy>`_ delimiters may be different.
 - INTEGER PRIMARY KEY  should be mapped to the SERIAL type in MonetDB/e.
 - VACUUM is not supported. Garbage collection is implicit.
-- EXPLAIN is based on the MonetDB abstract machine.
+- EXPLAIN is not supported.
+- User defined functions in Python (``create_function`` and ``create_aggregate``) are not supported.
 - PRAGMAs are not recognized.
 - `ON CONFLICT <https://www.sqlite.org/lang_conflict.html>`_ not supported.
 - `REPLACE <https://www.sqlite.org/lang_replace.html>`_ not supported

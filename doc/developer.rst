@@ -6,43 +6,52 @@ Developer information
 Setting up a testing environment
 ================================
 
-For development it is recommended to set up a virtual environment inside the source folder:
+First build MonetDB, see :doc:`installation` for what you need for that::
 
-.. code-block::
+    $ python engine/build.py
+
+Then install MonetDBe-Python in development mode in a virtual environment::
 
     $ python3 -m venv venv
     $ source venv/bin/activate
+    $ pip install -e ".[test,lint,doc]"
 
-The last command will active the virtual environment, and will replace the python3 and pip commands
-in your shell. Now make sure you have the latest pip installed:
-
-.. code-block::
-
-    $ pip install --upgrade pip
-
-Now install the MonetDBe-Python project in developing mode (hence the -e):
-
-.. code-block::
-
-    $ CFLAGS="-I<monetdb_prefix>/include/ -L<monetdb_prefix>/lib64/" pip install -e ".[test,doc]"
-
-The CFLAGS above are required to make sure pip can find MonetDB. Using developer mode, any changes to
-the Python code will be directly reflected without re-installation. The only exception is code related
-to the low-level interface, which does require a reinstall (just run the above command again).
+Changes to the Python code are used directly. Run the last command again after changing ``embed.h`` or
+``native_utilities.c``.
 
 
-Running the test suite
-======================
+Tests and checks
+================
 
-After setting up te testing environment, run from the source folder:
+These are also run on every pull request::
 
-.. code-block::
+    $ pytest
+    $ ruff check .
+    $ mypy
+    $ sphinx-build -W doc doc/_build
 
-    LD_LIBRARY_PATH=<monetdb_prefix>/lib pytest
+
+How it works
+============
+
+* ``monetdbe/_cffi/builder.py`` compiles the bindings to the C API of MonetDBe, which is declared in ``embed.h``.
+* ``monetdbe/_cffi/engine.py`` starts and stops MonetDB. There can be only one per process. MonetDB should be stopped by
+  the thread that started it, so this is done in a background thread.
+* ``monetdbe/_cffi/internal.py`` is a thin layer on top of the C API. The conversions to and from Python and numpy are in
+  ``convert.py``, ``bind.py`` and ``append.py``.
+* The other modules implement the DB-API.
 
 
-Making binary wheels
-====================
+The MonetDB version
+===================
 
-This is fully automated on Github Actions, the build scripts are located in `.github/workflows/`.
+The version of MonetDB is set in ``engine/build.py``. The changes we need are in ``engine/patches``, each with an
+explanation. They should be removed once they are part of MonetDB.
 
+
+Making a release
+================
+
+Update ``monetdbe/version.py`` and ``CHANGELOG.md`` and push a tag with the version number. The *Wheels* workflow builds
+and tests the wheels for all platforms with cibuildwheel, and uploads them to PyPI. This requires a `trusted publisher
+<https://docs.pypi.org/trusted-publishers/>`_ for the ``wheels.yml`` workflow and the ``pypi`` environment.
