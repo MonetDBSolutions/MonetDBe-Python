@@ -1,0 +1,26 @@
+name: PyPI
+
+# Checks if the released version can be installed and used on all platforms.
+on:
+  schedule:
+    - cron: "15 1 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15"]
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install --only-binary monetdbe monetdbe
+      - run: python -c "from monetdbe._cffi.util import print_info; print_info()"
+      - run: python -c "import monetdbe; print(monetdbe.connect().execute('select count(*) from sys.tables').fetchdf())"

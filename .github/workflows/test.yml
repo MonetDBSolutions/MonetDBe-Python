@@ -1,0 +1,43 @@
+name: Test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install the dependencies of MonetDB
+        run: sudo apt-get update && sudo apt-get install -y bison cmake libpcre2-dev zlib1g-dev libbz2-dev liblzma-dev liblz4-dev
+      - uses: actions/cache@v6
+        id: engine
+        with:
+          path: engine/install
+          key: engine-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engine/build.py', 'engine/patches/*') }}
+      - name: Build MonetDB
+        if: steps.engine.outputs.cache-hit != 'true'
+        run: python engine/build.py
+      - name: Install MonetDBe-Python
+        run: pip install -e .[test,lint,doc]
+      - name: Lint
+        run: ruff check .
+      - name: Check the types
+        run: mypy
+      - name: Test
+        run: pytest
+      - name: Build the documentation
+        run: sphinx-build -W doc doc/_build
