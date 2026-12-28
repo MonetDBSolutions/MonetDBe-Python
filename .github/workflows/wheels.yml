@@ -37,7 +37,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           choco install -y --no-progress winflexbison3
-          vcpkg install --triplet x64-windows pcre2 zlib bzip2 liblzma lz4 libiconv
+          vcpkg install --triplet x64-windows pcre2 zlib bzip2 liblzma lz4 libiconv getopt
       - uses: pypa/cibuildwheel@v4.4.0
       - uses: actions/upload-artifact@v7
         with:
