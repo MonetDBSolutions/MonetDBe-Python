@@ -170,12 +170,14 @@ def test_fetchnumpy(con, sql_type, literal, dtype):
     assert con.execute("select count(*), count(distinct v) from test where v is not null").fetchall() == [(2, 1)]
 
 
+@pytest.mark.int128
 def test_large_hugeint(con):
     cursor = con.execute("select * from (values (cast(1 as hugeint) * 9223372036854775807 * 4), (null), (-1)) as t(v)")
     assert cursor.fetchnumpy()['v'].tolist() == [9223372036854775807 * 4, None, -1]
     assert cursor.fetchall() == [(9223372036854775807 * 4,), (None,), (-1,)]
 
 
+@pytest.mark.int128
 def test_sum_is_exact(con):
     con.execute("create table test (i bigint, d decimal(18,2))")
     con.execute("insert into test values (9223372036854775807, 0.01), (9223372036854775807, 9999999999999999.99)")
@@ -219,6 +221,7 @@ def test_duplicate_column_names(con):
     assert df.values.tolist() == [[1, 2, 3]]
 
 
+@pytest.mark.int128
 def test_empty_result(con):
     con.execute("create table test (i int, s string, d date, t timestamp, x decimal(5,2), h hugeint, b blob)")
     cursor = con.execute("select * from test")

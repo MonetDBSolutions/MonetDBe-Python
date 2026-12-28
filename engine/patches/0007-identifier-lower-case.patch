@@ -1,0 +1,19 @@
+Convert only ASCII characters of identifiers to lower case
+
+tolower() uses the locale of the process. On Windows that changes the bytes of UTF-8 characters, so 'select 1 as \xff'
+returned a name that is not valid UTF-8.
+
+--- a/sql/common/sql_string.c
++++ b/sql/common/sql_string.c
+@@ -26,7 +26,10 @@
+ 	char *r = s;
+ 
+ 	while (*s) {
+-		*s = (char) tolower(*s);
++		/* not tolower(): depending on the locale that changes the bytes of
++		 * UTF-8 characters */
++		if (*s >= 'A' && *s <= 'Z')
++			*s += 'a' - 'A';
+ 		s++;
+ 	}
+ 	return r;

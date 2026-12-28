@@ -60,6 +60,7 @@ def test_iterdump():
     assert any(statement.startswith('INSERT INTO "sys"."test"') for statement in statements)
 
 
+@pytest.mark.int128
 def test_all_types(tmp_path):
     columns = {
         'boolean': 'true', 'tinyint': '-127', 'bigint': '9223372036854775807', 'real': '0.1', 'double': '1e-300',
@@ -115,7 +116,8 @@ def test_all_objects(tmp_path):
             con.execute("insert into child(p) values (4)")
 
 
-def test_restore_mclient_dump(tmp_path):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_restore_mclient_dump(tmp_path, newline):
     path = tmp_path / 'backup.sql'
     path.write_text(r"""START TRANSACTION;
 CREATE TABLE "sys"."test" (
@@ -127,7 +129,7 @@ COPY 3 RECORDS INTO "sys"."test" FROM stdin USING DELIMITERS E'\t',E'\n','"';
 2	NULL
 3	";"
 COMMIT;
-""")
+""", newline=newline)
     with monetdbe.connect() as con:
         con.restore(path)
         assert con.execute("select * from test").fetchall() == [(1, 'a;\n"b'), (2, None), (3, ';')]

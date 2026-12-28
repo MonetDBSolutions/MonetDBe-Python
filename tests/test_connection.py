@@ -90,6 +90,7 @@ def test_lastrowid():
         assert cursor.execute("insert into test (i) values (5), (6)").lastrowid == 3
 
 
+@pytest.mark.int128
 def test_description():
     """issue 113 and 119"""
     with monetdbe.connect() as con:

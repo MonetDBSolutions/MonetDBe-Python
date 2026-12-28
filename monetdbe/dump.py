@@ -92,7 +92,8 @@ def read_dump(file: TextIO) -> Iterator[str]:
     for line in file:
         copy = _copy.match(line)
         if copy and not lines:
-            yield line + ''.join(next(file) for _ in range(int(copy.group(1))))
+            data = ''.join(next(file) for _ in range(int(copy.group(1))))
+            yield line + data.replace('\r\n', '\n')  # line endings of Windows, those in strings are escaped
             continue
         lines.append(line)
         if line.rstrip().endswith(';'):

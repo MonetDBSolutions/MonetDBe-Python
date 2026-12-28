@@ -37,7 +37,7 @@ classifiers = [
 [project.optional-dependencies]
 pandas = ["pandas>=1.4"]
 server = ["pymonetdb"]
-test = ["pytest", "pandas>=1.4", "pymonetdb"]
+test = ["pytest", "pytest-timeout", "pandas>=1.4", "pymonetdb"]
 lint = ["mypy", "ruff", "pandas-stubs", "types-cffi"]
 doc = ["sphinx", "sphinx_rtd_theme"]
 
@@ -59,6 +59,7 @@ monetdbe = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+timeout = 120  # a hang in MonetDB should not block the workflows
 
 [tool.ruff]
 line-length = 120
@@ -106,4 +107,4 @@ before-all = [
 
 [tool.cibuildwheel.windows]
 before-build = "pip install delvewheel"
-repair-wheel-command = "delvewheel repair --add-path engine/install/bin;engine/install/lib;C:/vcpkg/installed/x64-windows/bin -w {dest_dir} {wheel}"
+repair-wheel-command = "delvewheel repair --analyze-existing --add-path engine/install/bin;engine/install/lib;C:/vcpkg/installed/x64-windows/bin -w {dest_dir} {wheel}"
