@@ -1,87 +1,54 @@
-from setuptools import find_packages, setup
-from sys import platform
-from setuptools.command.build_ext import build_ext as _build_ext
-import runpy
+"""
+The metadata of this project is in pyproject.toml, this file only takes care of the extension module.
+
+Set MONETDBE_INCLUDE_PATH and MONETDBE_LIBRARY_PATH to the include and library directory of the MonetDB to use. By
+default that is the one made by engine/build.py.
+"""
 import os
+import sys
+import sysconfig
+from pathlib import Path
 
+from setuptools import setup
+from setuptools.command.build_ext import build_ext as _build_ext
 
-version_file = os.path.join(os.path.dirname(__file__), "monetdbe", "version.py")
-version_data = runpy.run_path(version_file)
-version = version_data['__version__']
+here = Path(__file__).resolve().parent
+prefix = here / "engine" / "install"
+include_dir = Path(os.environ.get("MONETDBE_INCLUDE_PATH") or prefix / "include")
+library_dir = Path(os.environ.get("MONETDBE_LIBRARY_PATH") or prefix / "lib")
 
+# one wheel works for all versions of Python, but there is no stable ABI for the free-threaded ones
+options = {} if sysconfig.get_config_var("Py_GIL_DISABLED") else {"bdist_wheel": {"py_limited_api": "cp310"}}
 
-def get_monetdbe_paths():
-    import os
-    """Obtain the paths for compiling and linking with monetdbe """
-
-    include_dir = os.environ.get("MONETDBE_INCLUDE_PATH")
-    library_dir = os.environ.get("MONETDBE_LIBRARY_PATH")
-
-    return {
-        "include_dir": include_dir,
-        "library_dir": library_dir,
-    }
-
-with open("README.md", "r") as fh:
-    long_description = fh.read()
-
-tests_require = [
-    'pytest',
-    'mypy',
-    'pycodestyle',
-    'data-science-types',
-    'types-setuptools',
-    'types-Jinja2',
-    'typing-extensions',
-    'pymonetdb',
-]
-
-extras_require = {
-    'test': tests_require,
-    'doc': ['sphinx', 'sphinx_rtd_theme'],
-
-}
-
-packages = find_packages(exclude=['tests', 'tests.test_lite'])
-
-if platform == 'win32':
-    package_data = {"monetdbe": ["*.dll"]}
-else:
-    package_data = {}
 
 class build_ext(_build_ext):
-    def finalize_options(self):
-        _build_ext.finalize_options(self)
-        opt = get_monetdbe_paths()
-        if opt['include_dir'] and opt['library_dir']:
-            self.include_dirs.append(opt['include_dir'])
-            self.library_dirs.append(opt['library_dir'])
+    def finalize_options(self) -> None:
+        super().finalize_options()
+        if include_dir.is_dir():
+            self.include_dirs.append(str(include_dir))
+        if library_dir.is_dir():
+            self.library_dirs.append(str(library_dir))
+            if sys.platform != "win32":
+                self.rpath.append(str(library_dir))
+
+    def run(self) -> None:
+        super().run()
+        # generate_series() is in a module MonetDB loads at runtime, so we need to ship it with our package
+        target = here / "monetdbe" if self.inplace else Path(self.build_lib) / "monetdbe"
+        for module in self.find_generator():
+            self.copy_file(str(module), str(target / module.name))
+
+    @staticmethod
+    def find_generator() -> "list[Path]":
+        modules = library_dir.glob("monetdb5*/*_generator.*")
+        return [path for path in modules if path.suffix in (".so", ".dylib", ".dll")]
+
+    def get_outputs(self) -> "list[str]":
+        return super().get_outputs() + [os.path.join(self.build_lib, "monetdbe", m.name) for m in self.find_generator()]
+
 
 setup(
-    name="monetdbe",
-    version=version,
-    author="Gijs Molenaar",
-    author_email="gijs@pythonic.nl",
-    description="MonetDBe - the Python embedded MonetDB",
-    long_description=long_description,
-    long_description_content_type="text/markdown",
-    url="https://github.com/monetdBSolutions/MonetDBe-Python/",
-    packages=find_packages(),
-    classifiers=[
-        "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3 :: Only",
-        "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
-        "Topic :: Database",
-        "Topic :: Database :: Database Engines/Servers",
-        "Topic :: Database :: Front-Ends",
-    ],
-    python_requires='>=3.7',
-    setup_requires=["cffi>=1.0.0", "Jinja2"],
-    extras_require=extras_require,
     cffi_modules=["monetdbe/_cffi/builder.py:ffibuilder"],
-    cmdclass = {'build_ext': build_ext},
-    install_requires=["cffi>=1.0.0", "numpy", "pandas"],
-    tests_require=tests_require,
-    test_suite="tests",
-    package_data=package_data,
+    cmdclass={"build_ext": build_ext},
+    options=options,
 )

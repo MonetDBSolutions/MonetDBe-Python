@@ -1,6 +1,109 @@
 [build-system]
-requires = ["setuptools >= 40.6.0", "wheel", 'cffi', 'jinja2']
+requires = ["setuptools>=77", "cffi>=1.17"]
 build-backend = "setuptools.build_meta"
 
-[mypy]
-plugins = "numpy.typing.mypy_plugin"
+[project]
+name = "monetdbe"
+description = "MonetDBe - the Python embedded MonetDB"
+readme = "README.md"
+license = "MPL-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Gijs Molenaar", email = "gijs@pythonic.nl" }]
+requires-python = ">=3.10"
+dependencies = ["cffi>=1.17", "numpy>=1.22"]
+dynamic = ["version"]
+keywords = ["database", "sql", "olap", "column-store", "embedded", "monetdb"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Database",
+    "Topic :: Database :: Database Engines/Servers",
+    "Topic :: Database :: Front-Ends",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+pandas = ["pandas>=1.4"]
+server = ["pymonetdb"]
+test = ["pytest", "pandas>=1.4", "pymonetdb"]
+lint = ["mypy", "ruff", "pandas-stubs", "types-cffi"]
+doc = ["sphinx", "sphinx_rtd_theme"]
+
+[project.urls]
+Homepage = "https://github.com/MonetDBSolutions/MonetDBe-Python"
+Documentation = "https://monetdbe.readthedocs.io/"
+Changelog = "https://github.com/MonetDBSolutions/MonetDBe-Python/blob/master/CHANGELOG.md"
+Issues = "https://github.com/MonetDBSolutions/MonetDBe-Python/issues"
+
+[tool.setuptools]
+packages = ["monetdbe", "monetdbe._cffi"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { attr = "monetdbe.version.__version__" }
+
+[tool.setuptools.package-data]
+monetdbe = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["doc", "notebooks", "tests/test_lite"]
+
+[tool.ruff.lint]
+select = ["B", "C4", "E", "F", "I", "UP", "W"]
+ignore = ["B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B", "C4", "E", "F841", "UP"]  # based on the tests of sqlite3 in Python
+
+[tool.mypy]
+packages = ["monetdbe"]
+warn_unused_configs = true
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["pymonetdb.*", "monetdbe._lowlevel.*"]
+ignore_missing_imports = true
+
+[tool.cibuildwheel]
+# All regular Python versions share one wheel, since we use the stable ABI. The free-threaded ones need their own. The
+# wheel is installed and tested on every version.
+build = ["cp310-*", "cp311-*", "cp312-*", "cp313-*", "cp314-*", "cp315-*", "cp314t-*", "cp315t-*"]
+skip = ["*-musllinux_*", "*-manylinux_i686", "*-win32"]
+before-all = "python engine/build.py"
+test-extras = ["test"]
+test-command = "pytest --import-mode=importlib {project}/tests"  # use the wheel, and not the source code
+
+[tool.cibuildwheel.linux]
+before-all = [
+    "dnf -y install bison cmake pcre2-devel zlib-devel bzip2-devel xz-devel lz4-devel",
+    "/opt/python/cp312-cp312/bin/python engine/build.py",
+]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
+[tool.cibuildwheel.macos]
+before-all = [
+    "brew install bison pcre2 lz4 xz",
+    "python3 engine/build.py",
+]
+
+[tool.cibuildwheel.windows]
+before-build = "pip install delvewheel"
+repair-wheel-command = "delvewheel repair --add-path engine/install/bin;engine/install/lib;C:/vcpkg/installed/x64-windows/bin -w {dest_dir} {wheel}"
