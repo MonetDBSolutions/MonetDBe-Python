@@ -142,16 +142,18 @@ class ConnectionTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             self.cx.in_transaction = True
 
-    @unittest.skip("TODO: Not yet implemented, see issue #22")
     def test_OpenUri(self):
+        self.cx.close()
         self.addCleanup(rmtree, TESTFN)
         with monetdbe.connect(TESTFN) as cx:
             cx.execute('create table test(id integer)')
         with monetdbe.connect('file:' + TESTFN, uri=True) as cx:
             cx.execute('insert into test(id) values(0)')
-        with monetdbe.connect('file:' + TESTFN + '?mode=ro', uri=True) as cx:
-            with self.assertRaises(monetdbe.OperationalError):
-                cx.execute('insert into test(id) values(1)')
+        with monetdbe.connect('file:' + TESTFN + '?mode=rw&nr_threads=2', uri=True) as cx:
+            self.assertEqual(cx.execute('select * from test').fetchall(), [(0,)])
+        # not supported by MonetDB
+        with self.assertRaises(monetdbe.NotSupportedError):
+            monetdbe.connect('file:' + TESTFN + '?mode=ro', uri=True)
 
 
 class VariousConnectionTests(unittest.TestCase):
@@ -236,9 +238,8 @@ class CursorTests(unittest.TestCase):
         with self.assertRaises(monetdbe.OperationalError):
             self.cu.execute("select asdf")
 
-    @unittest.skip("todo/note (gijs): disable this for now since the monetdbe engine sees this as valid")
     def test_ExecuteTooMuchSql(self):
-        with self.assertRaises(monetdbe.OperationalError):
+        with self.assertRaises(monetdbe.ProgrammingError):
             self.cu.execute("select 5+4; select 4+5")
 
     def test_ExecuteTooMuchSql2(self):
@@ -261,7 +262,7 @@ class CursorTests(unittest.TestCase):
             self.cx.execute(";")
 
     def test_ExecuteWrongSqlArg(self):
-        with self.assertRaises(monetdbe.OperationalError):
+        with self.assertRaises(TypeError):
             self.cu.execute(42)
 
     def test_ExecuteArgInt(self):
@@ -273,13 +274,10 @@ class CursorTests(unittest.TestCase):
     def test_ExecuteArgString(self):
         self.cu.execute("insert into test(name) values (?)", ("Hugo",))
 
-    @unittest.skip("todo: not yet supported, see issue #21")
     def test_ExecuteArgStringWithZeroByte(self):
-        self.cu.execute("insert into test(name) values (?)", ("Hu\x00go",))
-
-        self.cu.execute("select name from test where id=?", (self.cu.lastrowid,))
-        row = self.cu.fetchone()
-        self.assertEqual(row[0], "Hu\x00go")
+        # note: MonetDB can't store this
+        with self.assertRaises(monetdbe.DataError):
+            self.cu.execute("insert into test(name) values (?)", ("Hu\x00go",))
 
     def test_ExecuteNonIterable(self):
         with self.assertRaises(ValueError) as cm:
@@ -435,10 +433,6 @@ class CursorTests(unittest.TestCase):
         row = self.cu.fetchone()
         self.assertEqual(row, None)
 
-    @unittest.skip(
-        """
-        monetdbe returns the parameter description table for PREPARED statements.
-        Not really sure if it is a bad thing that the cursor can fetch that information""")
     def test_FetchoneNoStatement(self):
         cur = self.cx.cursor()
         row = cur.fetchone()
@@ -551,13 +545,12 @@ class CursorTests(unittest.TestCase):
         self.assertEqual(results, expected)
 
 
-@unittest.skip("todo (gijs): for now we dont support or check for multi-threading")
 class ThreadTests(unittest.TestCase):
     def setUp(self):
         self.con = monetdbe.connect(":memory:")
         self.cur = self.con.cursor()
         # NOTE: (gijs) replaced binary type with blob
-        self.cur.execute("create table test(id integer primary key, name text, bin blob, ratio float, ts timestamp)")
+        self.cur.execute("create table test(id integer auto_increment primary key, name text, bin blob, ratio float, ts timestamp)")
 
     def tearDown(self):
         self.cur.close()

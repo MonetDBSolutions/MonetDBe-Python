@@ -55,24 +55,21 @@ class TransactionTests(unittest.TestCase):
         except OSError:
             pass
 
-    @unittest.skip("disabled: for MonetDBe both cursors are equal")
     def test_DMLDoesNotAutoCommitBefore(self):
         self.cur1.execute("create table test(i int)")
         self.cur1.execute("insert into test(i) values (5)")
         self.cur1.execute("create table test2(j int)")
-        self.cur2.execute("select i from test")
-        res = self.cur2.fetchall()
-        self.assertEqual(len(res), 0)
+        with self.assertRaises(monetdbe.OperationalError):
+            self.cur2.execute("select i from test")
 
-    @unittest.skip("disabled: for MonetDBe both cursors are equal")
     def test_InsertStartsTransaction(self):
         self.cur1.execute("create table test(i int)")
+        self.con1.commit()
         self.cur1.execute("insert into test(i) values (5)")
         self.cur2.execute("select i from test")
         res = self.cur2.fetchall()
         self.assertEqual(len(res), 0)
 
-    @unittest.skip("disabled: for MonetDBe both cursors are equal")
     def test_UpdateStartsTransaction(self):
         self.cur1.execute("create table test(i int)")
         self.cur1.execute("insert into test(i) values (5)")
@@ -82,7 +79,6 @@ class TransactionTests(unittest.TestCase):
         res = self.cur2.fetchone()[0]
         self.assertEqual(res, 5)
 
-    @unittest.skip("disabled: for MonetDBe both cursors are equal")
     def test_DeleteStartsTransaction(self):
         self.cur1.execute("create table test(i int)")
         self.cur1.execute("insert into test(i) values (5)")
@@ -140,13 +136,12 @@ class TransactionTests(unittest.TestCase):
         # NO self.con2.rollback() HERE!!!
         self.con1.commit()
 
-    @unittest.skip("disabled: MonetDBe does not yet support concurrent connections to different dbfarm's")
     def test_RollbackCursorConsistency(self):
         """
         Checks if cursors on the connection are set into a "reset" state
         when a rollback is done on the connection.
         """
-        con = monetdbe.connect(":memory:")
+        con = monetdbe.connect(self.db_path)
         cur = con.cursor()
         cur.execute("create table test(x int)")
         cur.execute("insert into test(x) values (5)")

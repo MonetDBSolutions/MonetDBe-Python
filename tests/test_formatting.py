@@ -46,13 +46,13 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.con.execute("insert into test(i, s) values (?)", 5)
 
-    @unittest.skip("we don't support multiple open connections yet")
     def test_qmark_multiple_cons(self):
-        con1 = monetdbe.connect()
-        con1.execute("create table test(i int, s text)")
+        self.con.commit()
+        con1 = monetdbe.connect(autocommit=True)
         con1.execute("insert into test(i, s) values (?, ?)", (5, "bla"))
-        con2 = monetdbe.connect()
-        con2.execute("create table test(i int, s text)")
-        con2.execute("insert into test(i, s) values (?, ?)", (5, "bla"))
-        con1.execute("create table test(i int, s text)")
-        con1.execute("insert into test(i, s) values (?, ?)", (5, "bla"))
+        con2 = monetdbe.connect(autocommit=True)
+        con2.execute("insert into test(i, s) values (?, ?)", (6, "bla"))
+        con1.execute("insert into test(i, s) values (?, ?)", (7, "bla"))
+        self.assertEqual(self.con.execute("select i from test order by i").fetchall(), [(5,), (6,), (7,)])
+        con1.close()
+        con2.close()

@@ -54,7 +54,6 @@ class TestmonetdbeBase(TestCase):
             result = cur.execute('SELECT d FROM pylite04_date').fetchdf()
             assert result['d'][0] == pd.Timestamp('2000-01-01'), "Incorrect result"
 
-    @skip("we don't support multiple open  connections yet")
     def test_connections(self):
         # create two clients
         conn = monetdbe.connect(autocommit=True)
@@ -64,17 +63,21 @@ class TestmonetdbeBase(TestCase):
         cur.create('pylite05', {'i': numpy.arange(1000)})
 
         # check that table was successfully created
-        result = monetdbe.connect().execute('SELECT MIN(i) AS minimum FROM pylite05', client=conn)
+        result = conn.execute('SELECT MIN(i) AS minimum FROM pylite05').fetchnumpy()
         assert result['minimum'][0] == 0, "Incorrect result"
-        # attempt to query the table from another client
-        with pytest.raises(monetdbe.DatabaseError):
-            monetdbe.connect().execute('SELECT * FROM pylite05', client=conn2)
-
-        # now commit the table
-        monetdbe.connect().execute('COMMIT', client=conn)
-        # query the table again from the other client, this time it should be there
-        result = monetdbe.connect().execute('SELECT MIN(i) AS minimum FROM pylite05', client=conn2)
+        # the table is also visible for the other client
+        result = conn2.execute('SELECT MIN(i) AS minimum FROM pylite05').fetchnumpy()
         assert result['minimum'][0] == 0, "Incorrect result"
+        # but changes are not, until these are committed
+        conn2.rollback()
+        conn.execute('BEGIN TRANSACTION')
+        conn.execute('INSERT INTO pylite05 VALUES (-1)')
+        assert conn2.execute('SELECT MIN(i) FROM pylite05').fetchone() == (0,)
+        conn2.rollback()
+        conn.commit()
+        assert conn2.execute('SELECT MIN(i) FROM pylite05').fetchone() == (-1,)
+        conn.close()
+        conn2.close()
 
     def test_non_existent_table(self, ):
         # select from non-existent table

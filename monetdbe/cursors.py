@@ -1,147 +1,278 @@
-# mypy: disable-error-code="union-attr, arg-type, assignment"
-from typing import Optional, Iterable, Union, cast, Iterator, Dict, Sequence, TYPE_CHECKING, Any, List, Mapping
+"""
+This module contains the monetdbe cursor class.
+"""
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import timedelta
+from itertools import chain, repeat
+from re import compile
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    Optional,
+    Union,
+)
 from warnings import warn
+
 import numpy as np
-import pandas as pd
-from monetdbe.connection import Connection, Description
-from monetdbe.exceptions import ProgrammingError, InterfaceError
-from monetdbe.formatting import format_query, strip_split_and_clean, parameters_type
-from monetdbe.monetize import monet_identifier_escape
-from monetdbe.types import supported_numpy_types
+
+from monetdbe.converters import PARSE_COLNAMES, PARSE_DECLTYPES, converters
+from monetdbe.exceptions import InterfaceError, NotSupportedError, OperationalError, ProgrammingError
+from monetdbe.formatting import (
+    first_word,
+    format_query,
+    is_simple_insert,
+    parameters_type,
+    paramstyles,
+    split_statements,
+)
+from monetdbe.monetize import adapt, monet_identifier_escape
 
 if TYPE_CHECKING:
-    from monetdbe.row import Row
+    from pandas import DataFrame
 
-paramstyles = {"qmark", "numeric", "named", "format", "pyformat"}
+    from monetdbe._cffi.internal import Internal, Result, Statement
+    from monetdbe.connection import Connection
+
+# the number of rows that is converted to Python objects at once
+FIRST_CHUNK = 64
+MAX_CHUNK = 65536
+
+# the names users might have registered a converter for, for every name MonetDB uses
+type_aliases: dict[str, tuple[str, ...]] = {
+    'BIGINT': ('BIGINT',),
+    'BLOB': ('BLOB', 'BINARY LARGE OBJECT'),
+    'BOOLEAN': ('BOOLEAN', 'BOOL'),
+    'CHAR': ('CHAR', 'CHARACTER'),
+    'CLOB': ('CLOB', 'STRING', 'TEXT'),
+    'DECIMAL': ('DECIMAL', 'NUMERIC', 'DEC'),
+    'DOUBLE': ('DOUBLE', 'FLOAT', 'DOUBLE PRECISION'),
+    'INT': ('INT', 'INTEGER'),
+    'TIMESTAMPTZ': ('TIMESTAMPTZ', 'TIMESTAMP WITH TIME ZONE'),
+    'TIMETZ': ('TIMETZ', 'TIME WITH TIME ZONE'),
+    'VARCHAR': ('VARCHAR', 'STRING', 'TEXT', 'CHARACTER VARYING'),
+}
+
+_column_name = compile(r"^(.*?)\s*\[([^\]]*)\]\s*$")
 
 
-def _pandas_to_numpy_dict(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    return {label: np.array(column) for label, column in df.items()}  # type: ignore
+class Description(NamedTuple):
+    name: str
+    type_code: str
+    display_size: int | None
+    internal_size: int | None
+    precision: int | None
+    scale: int | None
+    null_ok: bool | None
+
+
+def _to_bytes(value: Any) -> bytes:
+    """
+    The representation of a value that is passed to a converter.
+    """
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, bool):
+        return b'1' if value else b'0'
+    return str(value).encode()
+
+
+def _pandas_to_numpy(series: Any) -> np.ndarray:
+    """
+    Convert a Pandas series to an array with a mask for the missing values.
+    """
+    dtype = series.dtype
+    if isinstance(dtype, np.dtype):
+        return series.to_numpy()
+    mask = series.isna().to_numpy()
+    if hasattr(dtype, 'categories'):
+        series, dtype = series.astype(dtype.categories.dtype), dtype.categories.dtype
+    if hasattr(dtype, 'tz') or dtype.kind not in 'biuf':
+        values = series.astype(object).to_numpy()
+    else:  # a type that supports missing values
+        values = series.to_numpy(dtype=getattr(dtype, 'numpy_dtype', None), na_value=dtype.type(0))
+    return np.ma.masked_array(values, mask=mask)  # type: ignore[no-untyped-call, no-any-return]
+
+
+def _to_arrays(values: Any) -> dict[str, np.ndarray]:
+    """
+    Convert a DataFrame or a mapping of columns.
+    """
+    result = {}
+    is_frame = hasattr(values, 'columns')
+    for name, column in values.items():
+        if not isinstance(name, str) and not is_frame:
+            raise ProgrammingError(f"A column name should be a string, not {type(name)}")
+        if hasattr(column, 'to_numpy') and hasattr(column, 'isna'):
+            array = _pandas_to_numpy(column)
+        elif isinstance(column, np.ndarray):
+            array = column
+        else:
+            array = np.asarray(column)
+            if array.dtype.kind == 'S' or (
+                    array.dtype.kind == 'U' and not all(isinstance(value, str) for value in column)):
+                # numpy strips null characters from bytes, and converted for example a None to 'None'
+                array = np.array(column, dtype=object)
+        if str(name) in result:
+            raise ProgrammingError(f"Column name '{name}' is used more than once")
+        result[str(name)] = array
+    return result
+
+
+def _to_objects(array: np.ndarray) -> list[Any]:
+    """
+    Convert an array to a list of Python objects.
+    """
+    if array.dtype.kind == 'M' and np.datetime_data(array.dtype)[0] in ('h', 'm', 'ns', 'ps', 'fs', 'as'):
+        array = array.astype('datetime64[us]')  # otherwise we get integers
+    elif array.dtype.kind == 'm':
+        array = array.astype('timedelta64[us]')
+    return array.tolist()  # type: ignore[no-any-return]
+
+
+def _column_type(name: str, array: np.ndarray) -> str:
+    """
+    The best SQL type to store this array in.
+    """
+    from monetdbe._cffi.append import infer, split_mask
+
+    kind = array.dtype.kind
+    if kind == 'O':
+        values, mask = split_mask(array)
+        array = infer(values, mask)
+        kind = array.dtype.kind
+        if kind == 'O':
+            from datetime import date, datetime
+            from decimal import Decimal
+            used = values[~mask]
+            for types, sql_type in ((datetime, 'TIMESTAMP'), (date, 'DATE'), (timedelta, 'INTERVAL SECOND'),
+                                    ((bytes, bytearray, memoryview), 'BLOB')):
+                if all(isinstance(value, types) for value in used):  # type: ignore[arg-type]
+                    if sql_type == 'TIMESTAMP' and any(value.tzinfo for value in used):
+                        return 'TIMESTAMP WITH TIME ZONE'
+                    return sql_type
+            if all(isinstance(value, Decimal) and value.is_finite() for value in used):
+                scale = max(max(-int(value.as_tuple().exponent), 0) for value in used)
+                digits = max(value.adjusted() + 1 for value in used)
+                if scale + max(digits, 1) <= 18:
+                    return f'DECIMAL(18, {scale})'
+                return f'DECIMAL(38, {scale})'
+            return 'STRING'
+        if mask.all():
+            return 'STRING'
+    if kind == 'b':
+        return 'BOOLEAN'
+    if kind in 'iu':
+        size = array.dtype.itemsize * (2 if kind == 'u' else 1)
+        return {1: 'TINYINT', 2: 'SMALLINT', 4: 'INT'}.get(size, 'BIGINT')
+    if kind == 'f':
+        return 'REAL' if array.dtype.itemsize <= 4 else 'DOUBLE'
+    if kind in 'UT':
+        return 'STRING'
+    if kind == 'M':
+        return 'DATE' if np.datetime_data(array.dtype)[0] in 'YMWD' else 'TIMESTAMP'
+    if kind == 'm':
+        return 'INTERVAL SECOND'
+    if kind == 'S':
+        return 'BLOB'
+    raise NotSupportedError(f"Unsupported dtype '{array.dtype}' for column '{name}'")
 
 
 class Cursor:
-    lastrowid = 0
+    """
+    Use a cursor to execute queries and to fetch the result. Every cursor has its own result.
+    """
 
     def __init__(self, con: 'Connection'):
-
+        from monetdbe.connection import Connection
         if not isinstance(con, Connection):
-            raise TypeError
+            raise TypeError(f"con should be a Connection, not {type(con)}")
 
-        # changing array size has no effect for monetdbe
-        self.arraysize = 1
+        self.connection: Connection | None = None
+        self._result: Result | None = None
+        self._rows: Iterator[Any] | None = None
+        self._exhausted = False
+        self._reset_by_rollback = False
 
-        self.connection: Optional[Connection] = con
+        self.connection = con
+        self.arraysize = 1  # the default number of rows for fetchmany()
         self.rowcount = -1
-        self.prepare_id: Optional[int] = None
-        self.description: Optional[Description] = None
-        self.row_factory = None
+        self.lastrowid: int | None = None
+        self.description: list[Description] | None = None
+        self.row_factory: Callable | None = None
+        con._cursors.add(self)
 
-        self._fetch_generator: Optional[Iterator['Row']] = None
-
-    def __enter__(self):
+    def __enter__(self) -> 'Cursor':
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         self.close()
 
-    def __del__(self):
-        self.close()
-
-    def _set_description(self):
-        self.description = self.connection.get_description()
-
-    def __iter__(self) -> Iterator[Union['Row', Sequence[Any]]]:
-        # we import this late, otherwise the whole monetdbe project is unimportable
-        # if we don't have access to monetdbe shared library
-        from monetdbe._cffi.convert import extract
-        from monetdbe._cffi.internal import result_fetch
-
+    def __iter__(self) -> Iterator[Any]:
         self._check_connection()
+        return self
 
-        if not self.connection.result:
+    def __next__(self) -> Any:
+        row = self.fetchone()
+        if row is None and self._exhausted:
             raise StopIteration
+        return row
 
-        columns = list(map(lambda x: result_fetch(self.connection.result, x),
-                           range(self.connection.result.ncols)))  # type: ignore[union-attr]
-        for r in range(self.connection.result.nrows):
-            row = tuple(extract(rcol, r, self.connection.text_factory) for rcol in columns)
-            if self.connection.row_factory:
-                yield self.connection.row_factory(cur=self, row=row)
-            elif self.row_factory:  # Sqlite backwards compatibly
-                yield self.row_factory(self, row)
-            else:
-                yield row
-
-    def _check_connection(self):
+    def _check_connection(self) -> 'Connection':
         """
-        Check if we are attached to the lower level interface
+        Check if we are attached to an open connection
 
         Raises:
-            ProgrammingError: if no lower level interface is attached
+            ProgrammingError: if this is not the case
         """
-        if not hasattr(self, 'connection') or not self.connection:
-            raise ProgrammingError("no connection to lower level database available")
+        connection: Connection | None = getattr(self, 'connection', None)
+        if not connection:
+            raise ProgrammingError("The cursor has been closed, or Cursor.__init__() is not called")
+        connection._check()
+        return connection
 
-    def _check_result(self) -> None:
+    def _check_result(self) -> 'Result':
         """
         Check if an operation has been executed and a result is available.
 
         Raises:
             ProgrammingError: if no result is available.
         """
-        if not self.connection.result:
-            raise ProgrammingError("fetching data but no query executed")
-
-    def _execute_python(self, operation: str, parameters: parameters_type = None) -> 'Cursor':
-        """
-        Execute operation with Python based statement preparation.
-
-        Args:
-            operation: the query you want to execute
-            parameters: an optional iterable containing arguments for the operation.
-
-        Returns:
-            the cursor object itself
-
-        Raises:
-            OperationalError: if the execution failed
-        """
         self._check_connection()
+        self._check_rollback()
+        if not self._result:
+            raise ProgrammingError("fetching data but no query executed, or the query didn't return a result")
+        return self._result
 
-        self.description = None  # which will be set later in fetchall
+    def _check_rollback(self) -> None:
+        if self._reset_by_rollback:
+            raise InterfaceError("The transaction has been rolled back, execute the query again")
 
-        self.connection.cleanup_result()
+    def _on_rollback(self) -> None:
+        """
+        Called by the connection. What we didn't fetch yet might never have existed.
+        """
+        if self._result and not self._exhausted:
+            self._reset_by_rollback = True
 
-        splitted = strip_split_and_clean(operation)
-        if len(splitted) == 0:
-            raise ProgrammingError("Empty query")
-        if len(splitted) > 1:
-            raise ProgrammingError("Multiple queries in one execute() call")
+    def _reset(self) -> None:
+        """
+        Forget about the previous query.
+        """
+        result, self._result = getattr(self, '_result', None), None
+        if result:
+            result.close()
+        self._rows = None
+        self._exhausted = False
+        self._reset_by_rollback = False
+        self.description = None
+        self.rowcount = -1
 
-        formatted = format_query(operation, parameters)
-        self.connection.result, self.rowcount = self.connection.query(formatted, make_result=True)
-        self.connection.total_changes += self.rowcount
-        self._set_description()
-        return self
-
-    def _execute_monetdbe(self, operation: str, parameters: parameters_type = None):
-        from monetdbe._cffi.internal import bind, execute
-        self._check_connection()
-        prepare_result = self.connection.prepare(operation)
-        statement = prepare_result[0]
-
-        self.connection.type_info = None
-        if len(prepare_result) == 2:
-            self.connection.type_info = prepare_result[1]
-
-        if parameters:
-            for index, parameter in enumerate(parameters):
-                bind(statement, parameter, index, self.connection.type_info)
-        self.connection.result, self.rowcount = execute(statement, make_result=True)
-        self.connection.cleanup_statement(statement)
-        self.connection.total_changes += self.rowcount
-        self._set_description()
-        return self
+    def _query(self, connection: 'Connection', query: str) -> tuple[Optional['Result'], int]:
+        internal: Internal = connection._check()
+        if connection._trace_callback:
+            connection._trace_callback(query)
+        return internal.query(query)
 
     def execute(
             self,
@@ -149,181 +280,233 @@ class Cursor:
             parameters: parameters_type = None,
             paramstyle: str = "qmark"
     ) -> 'Cursor':
-        if paramstyle not in paramstyles:
-            raise ValueError(f"Unknown paramstyle {paramstyle}")
-        if (not parameters or isinstance(parameters, Sequence)) and paramstyle == "qmark":
-            return self._execute_monetdbe(operation, parameters)
-        return self._execute_python(operation, parameters)
-
-    def executemany(self, operation: str, seq_of_parameters: Union[Iterator, Iterable[Iterable]]) -> 'Cursor':
         """
-        Prepare a database operation (query or command) and then execute it against all parameter sequences or
-        mappings found in the sequence seq_of_parameters.
+        Execute a single SQL statement.
 
         Args:
-            operation: the SQL query to execute
-            seq_of_parameters: An optional iterator or iterable containing an iterable of arguments
+            operation: the query you want to execute
+            parameters: the values for the placeholders in the query. A sequence, or a mapping if the placeholders are
+                        named.
+            paramstyle: the style of the placeholders, can be qmark (?), numeric (:1), named (:name), format (%s) or
+                        pyformat (%(name)s). If there are no placeholders in this style we try the others.
+
+        Returns:
+            the cursor object itself
+
+        Raises:
+            OperationalError: if the execution failed
         """
-        self._check_connection()
-        self.description = None  # which will be set later in fetchall
-        self.connection.cleanup_result()
-        total_affected_rows = 0
+        if paramstyle not in paramstyles:
+            raise ValueError(f"Unknown paramstyle {paramstyle}")
+        connection = self._check_connection()
+        statement = self._single_statement(operation)
+        self._reset()
+        self._store(connection, *self._query(connection, format_query(statement, parameters, paramstyle)))
+        return self
 
-        if operation[:6].lower().strip() == 'select':
-            raise ProgrammingError("Don't use a SELECT statement with executemany()")
+    @staticmethod
+    def _single_statement(operation: str) -> str:
+        if not isinstance(operation, str):
+            raise TypeError(f"operation should be a string, not {type(operation)}")
+        if '\0' in operation:
+            raise ValueError("MonetDB doesn't support null characters in a query")
+        statements = split_statements(operation)
+        if not statements:
+            raise OperationalError("Empty query")
+        if len(statements) > 1:
+            raise ProgrammingError("Only one statement can be executed at a time, use executescript() instead")
+        word = first_word(statements[0])
+        if word in ('EXPLAIN', 'PLAN'):
+            # MonetDBe throws the output away, or prints it on the console
+            raise NotSupportedError(f"The embedded version of MonetDB doesn't support {word}")
+        return statements[0]
 
+    def _store(self, connection: 'Connection', result: Optional['Result'], affected_rows: int) -> None:
+        """
+        Process the result of a query
+        """
+        self.rowcount = affected_rows
+        if not result:
+            return
+        if result.last_id != -1:
+            self.lastrowid = result.last_id
+        if result.columns:
+            self.rowcount = result.count
+            self._result = result
+            self.description = self._describe(connection, result)
+        else:
+            connection.total_changes += max(affected_rows, 0)
+            result.close()
+
+    @staticmethod
+    def _describe(connection: 'Connection', result: 'Result') -> list[Description]:
+        description = []
+        for column in result.columns:
+            info, name = column.info, column.info.name
+            if connection._detect_types & PARSE_COLNAMES:
+                match = _column_name.match(name)
+                name = match.group(1) if match else name
+            description.append(Description(
+                name=name,
+                type_code=info.sql_type,
+                display_size=None,
+                internal_size=column.internal_size,
+                precision=info.digits or None,
+                scale=info.scale if info.sql_type == 'decimal' else None,
+                null_ok=None,
+            ))
+        return description
+
+    def executemany(self, operation: str, seq_of_parameters: Iterable[Any]) -> 'Cursor':
+        """
+        Execute a statement for all parameter sequences or mappings found in seq_of_parameters.
+
+        Args:
+            operation: the SQL statement to execute, anything but a SELECT
+            seq_of_parameters: an iterator or iterable containing the parameters
+        """
+        connection = self._check_connection()
+        statement = self._single_statement(operation)
+        if first_word(statement) in ('SELECT', 'WITH', 'VALUES', 'TABLE'):
+            raise ProgrammingError("executemany() can only be used for statements that don't return a result")
+
+        iterator: Iterator[Any]
         if hasattr(seq_of_parameters, '__iter__'):
             iterator = iter(seq_of_parameters)
+        elif hasattr(seq_of_parameters, '__next__'):  # an incomplete iterator
+            iterator = map(next, repeat(seq_of_parameters))  # type: ignore[arg-type]
         else:
-            iterator = seq_of_parameters  # type: ignore   # mypy gets confused here
+            raise TypeError(f"seq_of_parameters should be iterable, not {type(seq_of_parameters)}")
 
-        while True:
-            try:
-                parameters = next(iterator)
-            except StopIteration:
-                break
-
-            formatted = format_query(operation, parameters)
-            self.connection.result, affected_rows = self.connection.query(formatted, make_result=True)
-            total_affected_rows += affected_rows
-
-        self.rowcount = total_affected_rows
-        self.connection.total_changes += total_affected_rows
-        self._set_description()
+        self._reset()
+        simple = is_simple_insert(statement) and not connection._trace_callback
+        total = 0
+        known = True
+        prepared: Statement | None = None
+        try:
+            for index, parameters in enumerate(iterator):
+                affected_rows = None
+                if simple and index and isinstance(parameters, (list, tuple)):
+                    # A prepared statement is a lot faster, but not all values can be used as parameter.
+                    if not prepared:
+                        prepared = connection._check().prepare(statement)
+                    affected_rows = self._execute_prepared(prepared, parameters)
+                if affected_rows is None:
+                    self._store(connection, *self._query(connection, format_query(statement, parameters)))
+                    affected_rows = self.rowcount
+                else:
+                    connection.total_changes += affected_rows
+                known = known and affected_rows >= 0
+                total += affected_rows
+        finally:
+            if prepared:
+                prepared.close()
+        self._reset()
+        self.rowcount = total if known else -1
         return self
+
+    @staticmethod
+    def _execute_prepared(statement: 'Statement', parameters: Sequence[Any]) -> int | None:
+        """
+        Returns: The number of affected rows, or None if these parameters can't be used in a prepared statement.
+        """
+        from monetdbe._cffi.bind import NotExact
+
+        if len(parameters) != len(statement.parameters):
+            return None  # this will result in the proper exception
+        try:
+            statement.bind([adapt(value) for value in parameters])
+        except NotExact:
+            return None
+        return statement.execute()
 
     def close(self) -> None:
         """
-        Shut down the connection.
+        Close the cursor. It can't be used after this.
         """
-        if hasattr(self, 'connection') and self.connection and self.connection.result:
-            self.connection.cleanup_result()
+        if self.connection and self.connection._internal:
+            self.connection._check()  # raises an exception if used from the wrong thread
+        self._reset()
         self.connection = None
 
-    def executescript(self, sql_script: str) -> None:
+    def executescript(self, sql_script: str) -> 'Cursor':
         """
         This is a nonstandard convenience and SQLite compatibility method for executing multiple SQL statements at once.
-        It issues a COMMIT statement first, then executes the SQL script it gets as a parameter.
 
         Args:
             sql_script: A string containing one or more SQL statements, split by ;
-
-        Raises:
-            Error: If the previous call to .execute*() did not produce any result set or no call was issued yet.
-
         """
         self._check_connection()
-
         if not isinstance(sql_script, str):
             raise ValueError("script argument must be unicode.")
-
-        for query in strip_split_and_clean(sql_script):
+        for query in split_statements(sql_script):
             self.execute(query)
+        return self
 
-    def create(self, table, values, schema=None):
+    def create(self, table: str, values: Union['DataFrame', Mapping[str, Any]],
+               schema: str | None = None) -> 'Cursor':
         """
         Creates a table from a set of values or a pandas DataFrame.
+
+        Args:
+            table: The name of the new table
+            values: A pandas DataFrame or a dictionary of columns
+            schema: The SQL schema to use. If no schema is specified, the "sys" schema is used.
         """
         # note: this is a backwards compatibility function with monetdblite
         self._check_connection()
-
-        column_types = []
-
-        if not isinstance(values, dict):
-            values = _pandas_to_numpy_dict(values)
-        else:
-            vals = {}
-            for tpl in values.items():
-                if isinstance(tpl[1], np.ma.core.MaskedArray):
-                    vals[tpl[0]] = tpl[1]
-                else:
-                    vals[tpl[0]] = np.array(tpl[1])
-            values = vals
-        if schema is None:
-            schema = "sys"
-        for key, value in values.items():
-            arr = np.array(value)
-            if arr.dtype == np.bool_:
-                column_type = "BOOLEAN"
-            elif arr.dtype == np.int8:
-                column_type = 'TINYINT'
-            elif arr.dtype == np.int16 or arr.dtype == np.uint8:
-                column_type = 'SMALLINT'
-            elif arr.dtype == np.int32 or arr.dtype == np.uint16:
-                column_type = 'INT'
-            elif arr.dtype == np.int64 or arr.dtype == np.uint32 or arr.dtype == np.uint64:
-                column_type = 'BIGINT'
-            elif arr.dtype == np.float32:
-                column_type = 'REAL'
-            elif arr.dtype == np.float64:
-                column_type = 'DOUBLE'
-            elif np.issubdtype(arr.dtype, np.str_) or np.issubdtype(arr.dtype, np.str_) or np.issubdtype(arr.dtype, np.object_):
-                column_type = 'STRING'
-            else:
-                raise Exception('Unsupported dtype: %s' % (str(arr.dtype)))
-            column_types.append(column_type)
-        query = 'CREATE TABLE %s.%s (' % (
-            monet_identifier_escape(schema), monet_identifier_escape(table))
-        index = 0
-        for key in values.keys():
-            query += '%s %s, ' % (monet_identifier_escape(key), column_types[index])
-            index += 1
-        query = query[:-2] + ");"
-        # create the table
-        self.execute(query)
-        # insert the data into the table
-        self.insert(table, values, schema=schema)
+        schema = schema or "sys"
+        arrays = _to_arrays(values)
+        columns = ', '.join(f"{monet_identifier_escape(name)} {_column_type(name, array)}"
+                            for name, array in arrays.items())
+        self.execute(f"CREATE TABLE {monet_identifier_escape(schema)}.{monet_identifier_escape(table)} ({columns})")
+        self.insert(table, arrays, schema=schema)
         return self
 
-    def _insert_slow(self, table: str, data: Dict[str, np.ndarray], schema: str = 'sys'):
-        column_names = data.keys()
-        rows = data.values()
-        columns = ", ".join([str(i) for i in column_names])
-        rows_zipped = list(zip(*rows))
-        qmarks = ", ".join(['?'] * len(column_names))
-        query = f"insert into {schema}.{table} ({columns}) values ({qmarks})"
-        return self.executemany(query, rows_zipped)
+    def _insert_slow(self, table: str, data: Mapping[str, np.ndarray], schema: str) -> None:
+        columns = ', '.join(monet_identifier_escape(name) for name in data)
+        placeholders = ', '.join('?' * len(data))
+        self.executemany(
+            f"INSERT INTO {monet_identifier_escape(schema)}.{monet_identifier_escape(table)} ({columns}) "
+            f"VALUES ({placeholders})", zip(*[_to_objects(array) for array in data.values()]))
 
-    def insert(self, table: str, values: Union[pd.DataFrame, Mapping[str, np.ndarray]], schema: str = 'sys'):
+    def insert(self, table: str, values: Union['DataFrame', Mapping[str, Any]], schema: str = 'sys') -> 'Cursor':
         """
         Inserts a set of values into the specified table.
 
         Args:
             table: The table to insert into
-            values: The values. must be either a pandas DataFrame or a dictionary of values.
+            values: The values. must be either a pandas DataFrame or a dictionary of columns.
             schema: The SQL schema to use. If no schema is specified, the "sys" schema is used.
-       """
-        if isinstance(values, pd.DataFrame):
-            prepared = _pandas_to_numpy_dict(values)
+        """
+        from monetdbe._cffi.append import UnsupportedArray
+
+        connection = self._check_connection()
+        arrays = _to_arrays(values)
+        self._reset()
+        try:
+            count = connection._check().append(table=table, data=arrays, schema=schema)
+        except UnsupportedArray as e:
+            warn(f"{e}. Falling back to regular insert, which is a lot slower", stacklevel=2)
+            self._insert_slow(table, arrays, schema)
         else:
-            prepared = values
+            self.rowcount = count
+            connection.total_changes += count
+        return self
 
-        for key, value in prepared.items():
-            if not isinstance(value, (np.ma.core.MaskedArray, np.ndarray)):  # type: ignore
-                prepared[key] = np.array(value)
-
-        if sum(i.dtype.kind not in supported_numpy_types for i in prepared.values()):  # type: ignore
-            warn(
-                "One of the columns you are inserting is not of type int or float which fast append doesn't support. Falling back to regular insert.")
-            return self._insert_slow(table, prepared, schema)
-        return self.connection.append(schema=schema, table=table, data=prepared)
-
-    def setoutputsize(self, *args, **kwargs) -> None:
+    def setoutputsize(self, *args: Any, **kwargs: Any) -> None:
         """
         This method would normally set a column buffer size for fetching of large columns.
 
         MonetDBe-Python does not require this, so calling this function has no effect.
         """
-        ...
 
-    def setinputsizes(self, *args, **kwargs) -> None:
+    def setinputsizes(self, *args: Any, **kwargs: Any) -> None:
         """
         This method would normally be used before the .execute*() method is invoked to reserve memory.
 
         MonetDBe-Python does not require this, so calling this function has no effect.
-
         """
-        ...
 
     def commit(self) -> 'Cursor':
         """
@@ -332,13 +515,10 @@ class Cursor:
         Returns:
             the current cursor
         """
-        if not hasattr(self, 'connection') or not self.connection:
-            raise ProgrammingError("no connection to lower level database available")
-
-        self.connection.commit()
+        self._check_connection().commit()
         return self
 
-    def transaction(self):
+    def transaction(self) -> 'Cursor':
         """
         Start a new transaction
 
@@ -347,146 +527,160 @@ class Cursor:
         """
         return self.execute("BEGIN TRANSACTION")
 
-    def scroll(self, count: int, mode: str = 'relative'):
+    def scroll(self, count: int, mode: str = 'relative') -> None:
         """
         Scroll the cursor in the result set to a new position according to mode.
 
         We dont support scrolling, since the full result is available.
         """
-        raise NotImplementedError
+        raise NotSupportedError("scrolling is not supported")
 
-    def read_csv(self, table, *args, **kwargs):
-        values = pd.read_csv(*args, **kwargs)
-        return self.create(table=table, values=values)
-
-    def fetchdf(self) -> pd.DataFrame:
+    def _converters(self, connection: 'Connection', result: 'Result') -> list[Callable[[Any], Any] | None]:
         """
-        Fetch all results and return a Pandas DataFrame.
-
-        like .fetchall(), but returns a Pandas DataFrame.
+        The function to apply to all values that are not NULL, for every column.
         """
+        functions: list[Callable[[Any], Any] | None] = []
+        text_factory = connection.text_factory
+        for column in result.columns:
+            sql_type = column.info.sql_type.upper()
+            names: list[str] = []
+            if connection._detect_types & PARSE_COLNAMES:
+                match = _column_name.match(column.info.name)
+                if match:
+                    names.append(match.group(2).upper())
+            if connection._detect_types & PARSE_DECLTYPES:
+                names.extend(type_aliases.get(sql_type, (sql_type,)))
+            converter = next((converters[name] for name in names if name in converters), None)
+            if converter:
+                functions.append(lambda value, converter=converter: converter(_to_bytes(value)))  # type: ignore[misc]
+            elif text_factory and text_factory is not str and column.is_text:
+                if text_factory in (bytes, bytearray):
+                    functions.append(lambda value: text_factory(value.encode()))
+                else:
+                    functions.append(text_factory)
+            else:
+                functions.append(None)
+        return functions
+
+    def _chunks(self) -> Iterator[Iterator[Any]]:
+        """
+        Convert the result to rows, a part at a time.
+        """
+        result, connection = self._result, self.connection
+        assert result and connection
+        functions = self._converters(connection, result)
+        factory = self.row_factory or connection.row_factory
+        start, size = 0, FIRST_CHUNK
+        while start < result.count and result.columns:
+            columns: list[list[Any]] = []
+            for column, function in zip(result.columns, functions):
+                values = column.to_list(start, start + size)
+                if function:
+                    values = [None if value is None else function(value) for value in values]
+                columns.append(values)
+            rows: Iterator[Any] = zip(*columns)
+            if factory:
+                rows = (factory(self, row) for row in rows)
+            yield rows
+            start, size = start + size, min(size * 4, MAX_CHUNK)
+
+    def _iterate(self) -> Iterator[Any]:
         self._check_connection()
-        self._check_result()
-        return pd.DataFrame(cast(pd.DataFrame, self.fetchnumpy()))  # cast to make mypy happy
+        self._check_rollback()
+        if not self._result:
+            return iter(())
+        if self._rows is None:
+            self._rows = chain.from_iterable(self._chunks())
+        return self._rows
 
-    def fetchmany(self, size=None):
+    def fetchone(self) -> Any | None:
         """
-        Fetch the next set of rows of a query result, returning a list of tuples). An empty sequence is returned when
+        Fetch the next row of a query result set, returning a single tuple, or None when no more data is available.
+        """
+        for row in self._iterate():
+            return row
+        self._exhausted = True
+        return None
+
+    def fetchmany(self, size: int | None = None) -> list[Any]:
+        """
+        Fetch the next set of rows of a query result, returning a list of tuples. An empty sequence is returned when
         no more rows are available.
 
         args:
-            size: The number of rows to fetch. Fewer rows may be returned.
-
-        Returns: A number of rows from a query result as a list of tuples
-
-        Raises:
-            Error: If the previous call to .execute*() did not produce any result set or no call was issued yet.
-
+            size: The number of rows to fetch, the default is arraysize. Fewer rows may be returned.
         """
-        self._check_connection()
-        # self._check_result() sqlite test suite doesn't want us to bail out
-
-        if not self.connection.result:
-            return []
-
-        if not size:
-            size = self.arraysize
-        if not self._fetch_generator:
-            self._fetch_generator = self.__iter__()
-
-        rows = []
-        for i in range(size):
-            try:
-                rows.append(next(self._fetch_generator))
-            except StopIteration:
-                break
+        size = self.arraysize if size is None else size
+        rows: list[Any] = []
+        if size <= 0:
+            return rows
+        for row in self._iterate():
+            rows.append(row)
+            if len(rows) == size:
+                return rows
+        self._exhausted = True
         return rows
 
-    def fetchone(self) -> Optional[Union['Row', Sequence]]:
+    def fetchall(self) -> list[Any]:
         """
-        Fetch the next row of a query result set, returning a single tuple, or None when no more data is available.
-
-        Returns:
-            One row from a result set.
-
-        Raises:
-            Error: If the previous call to .execute*() did not produce any result set or no call was issued yet.
-
+        Fetch all (remaining) rows of a query result, returning them as a list of tuples.
         """
-        self._check_connection()
-        # self._check_result() sqlite test suite doesn't want us to bail out
-
-        if not self.connection.result:
-            return None
-
-        if not self._fetch_generator:
-            self._fetch_generator = self.__iter__()
-        try:
-            return next(self._fetch_generator)  # type: ignore[arg-type]
-        except StopIteration:
-            return None
-
-    def write_csv(self, table, *args, **kwargs):
-        return self.execute(f"select * from {table}").fetchdf().to_csv(*args, **kwargs)
-
-    def __iter_numpy__(self) -> Iterator[Union['Row', Sequence[Any]]]:
-        result = self.fetchall()
-
-        for row in result:
-            if self.connection.row_factory:  # type: ignore[union-attr]
-                yield self.connection.row_factory(cur=self, row=tuple(row))  # type: ignore[union-attr]
-            elif self.row_factory:  # Sqlite backwards compatibly
-                yield self.row_factory(self, tuple(row))
-            else:
-                yield tuple(row)
-
-    def fetchall(self) -> List[Union['Row', Sequence]]:
-        """
-        Fetch all (remaining) rows of a query result, returning them as a list of tuples).
-
-        Returns:
-            all (remaining) rows of a query result as a list of tuples
-
-        Raises:
-            Error: If the previous call to .execute*() did not produce any result set or no call was issued yet.
-        """
-        self._check_connection()
-
-        # note (gijs): sqlite test suite doesn't want us to raise exception here, so for now I disable this
-        # self._check_result()
-
-        if not self.connection.consistent:
-            raise InterfaceError("Tranaction rolled back, state inconsistent")
-
-        if not self.connection.result:
-            return []
-
-        rows = [i for i in self]
-        self.connection.cleanup_result()
+        rows = list(self._iterate())
+        self._exhausted = True
         return rows
 
-    def _fetchnumpy_slow(self) -> Mapping[str, np.ndarray]:
-        self._check_connection()
-        self._check_result()
-        all_ = self.fetchall()
-        names = (d.name for d in self.description)
-        flipped = zip(*all_)
-        return {k: v for k, v in zip(names, flipped)}  # type: ignore
-
-    def _fetchall_numpy(self):
-        result = self.fetchnumpy()
-        if result:
-            return list(np.vstack(list(result.values())).T)
-        return []
-
-    def fetchnumpy(self) -> Mapping[str, np.ndarray]:
+    def fetchnumpy(self, fixed_width_strings: bool = True) -> dict[str, np.ndarray]:
         """
-        Fetch all results and return a numpy array.
+        Fetch the complete result as a dictionary of masked NumPy arrays. All NULL values are masked.
 
-        like .fetchall(), but returns a numpy array.
+        If a column name is used more than once a number is added to the name.
+
+        Args:
+            fixed_width_strings: By default all strings in an array use as much memory as the longest one. Set this to
+                                 False to get an array of Python strings.
         """
-        from monetdbe._cffi.internal import result_fetch_numpy
+        result = self._check_result()
+        arrays: dict[str, np.ndarray] = {}
+        assert self.description
+        for column, description in zip(result.columns, self.description):
+            name, number = description.name, 1
+            while name in arrays:
+                number += 1
+                name = f"{description.name}_{number}"
+            arrays[name] = column.to_numpy(fixed_width_strings)
+        self._exhausted = True
+        return arrays
 
-        self._check_connection()
-        self._check_result()
-        return result_fetch_numpy(self.connection.result)  # type: ignore[union-attr]
+    def fetchdf(self) -> 'DataFrame':
+        """
+        Fetch the complete result as a Pandas DataFrame.
+        """
+        result = self._check_result()
+        pd = import_pandas()
+        df = pd.DataFrame(self.fetchnumpy(fixed_width_strings=False), copy=False)
+        assert self.description
+        for name, column in zip(df.columns, result.columns):
+            if column.info.sql_type == 'timestamptz':
+                df[name] = df[name].dt.tz_localize('UTC').dt.tz_convert(column.timezone)
+        df.columns = pd.Index([column.name for column in self.description])
+        return df
+
+    def read_csv(self, table: str, *args: Any, **kwargs: Any) -> 'Cursor':
+        """
+        Create a table from a CSV file. All other arguments are passed to pandas.read_csv().
+        """
+        return self.create(table=table, values=import_pandas().read_csv(*args, **kwargs))
+
+    def write_csv(self, table: str, *args: Any, **kwargs: Any) -> str | None:
+        """
+        Write a table to a CSV file. All other arguments are passed to pandas.DataFrame.to_csv().
+        """
+        return self.execute(f"select * from {table}").fetchdf().to_csv(*args, **kwargs)  # type: ignore[no-any-return]
+
+
+def import_pandas() -> Any:
+    try:
+        import pandas
+    except ImportError as e:
+        raise ImportError("This function requires Pandas, install it with: pip install monetdbe[pandas]") from e
+    return pandas

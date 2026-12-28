@@ -1,8 +1,10 @@
 import unittest
 from sys import platform
+
 import numpy as np
 import pytest
 from monetdbe._lowlevel import lib
+
 from monetdbe import connect
 from monetdbe.exceptions import ProgrammingError
 

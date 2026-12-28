@@ -22,7 +22,6 @@
 # 3. This notice may not be removed or altered from any source distribution.
 
 import datetime
-import functools
 import gc
 import unittest
 import weakref
@@ -127,7 +126,6 @@ class RegressionTests(unittest.TestCase):
         with self.assertRaises(monetdbe.OperationalError):
             self.con.execute("")
 
-    @unittest.skip("not supported (yet)")
     def test_TypeMapUsage(self):
         """
         pymonetdbe until 2.4.1 did not rebuild the row_cast_map when recompiling
@@ -326,12 +324,9 @@ class RegressionTests(unittest.TestCase):
         self.assertRaises(TypeError,
                           monetdbe.connect, ":memory:", isolation_level=123)
 
-    @unittest.skip("We don't handle \0 cases yet")
     def test_NullCharacter(self):
         # Issue #21147
         con = monetdbe.connect(":memory:")
-        self.assertRaises(ValueError, con, "\0select 1")
-        self.assertRaises(ValueError, con, "select 1\0")
         cur = con.cursor()
         self.assertRaises(ValueError, cur.execute, " \0select 2")
         self.assertRaises(ValueError, cur.execute, "select 2\0")
@@ -394,19 +389,18 @@ class TestMonetDBeBpo(unittest.TestCase):
         with self.assertRaises(AttributeError):
             del self.con.isolation_level
 
-    @unittest.skip("set_trace_callback not implemented yet")
     def test_Bpo37347(self):
         class Printer:
             def log(self, *args):
-                return monetdbe.monetdbe_OK
+                return 0
 
-        for method in [self.con.set_trace_callback,
-                       functools.partial(self.con.set_progress_handler, n=1),
-                       self.con.set_authorizer]:
+        con = monetdbe.connect()
+        # set_progress_handler and set_authorizer are not supported
+        for method in [con.set_trace_callback]:
             printer_instance = Printer()
             method(printer_instance.log)
             method(printer_instance.log)
-            self.con.execute("select 1")  # trigger seg fault
+            con.execute("select 1")  # trigger seg fault
             method(None)
 
 
@@ -492,7 +486,6 @@ class TestMonetDBeRegressions(unittest.TestCase):
         else:
             clean()
 
-    @unittest.skip("issue #84")
     def test_copy_into_issue84(self):
         con = monetdbe.connect()
         cur = con.execute("""
@@ -504,12 +497,13 @@ class TestMonetDBeRegressions(unittest.TestCase):
         """)
 
         path = str((Path(__file__).parent / "example.csv").resolve().absolute())
-        cur.execute(f"COPY  INTO test FROM '{path}' delimiters ',','\n'  best effort")
+        # a raw string, since paths on Windows contain a backslash
+        cur.execute(f"COPY INTO test FROM R'{path}' delimiters ',', E'\\n' best effort")
+        self.assertGreater(len(cur.execute("select * from test").fetchall()), 0)
         con.close()
 
-    @unittest.skip("Disabled since takes quite long")
     def test_crash_loop(self):
-        for i in range(1000):
+        for i in range(100):
             cx = monetdbe.connect(":memory:")
             cu = cx.cursor()
             cu.execute("create table test(id integer auto_increment primary key, name text)")
@@ -521,17 +515,18 @@ class TestMonetDBeRegressions(unittest.TestCase):
         cur = conn.cursor()
         res = cur.execute("create table tmp(i integer, s string)")
         res = cur.execute("insert into tmp values(123, 'hello''world'':\n ERROR');")
-        rows = res.fetchall()
-        print(rows)
+        self.assertEqual(res.fetchall(), [])
+        self.assertEqual(cur.execute("select * from tmp").fetchall(), [(123, "hello'world':\n ERROR")])
         conn.close()
 
-    @unittest.skip("Disabled until issue #118 is solved")
     def test_issue118_explain(self):
         conn = monetdbe.connect(':memory:')
         cur = conn.cursor()
-        res = cur.execute('explain select 1')
-        tbl = res.fetchall()
-        print(tbl)
+        # the embedded version of MonetDB doesn't return the plan, and only prints it or throws it away
+        with self.assertRaises(monetdbe.NotSupportedError):
+            cur.execute('explain select 1')
+        with self.assertRaises(monetdbe.NotSupportedError):
+            cur.execute('plan select 1')
         conn.close()
 
     def test_issue_136_bigint_result(self):
@@ -566,4 +561,4 @@ class TestMonetDBeRegressions(unittest.TestCase):
             q = "create function afunkyfunc(a double) returns double begin return a/2; end"
             res = cursor.execute(q)
             res = cursor.execute("select afunkyfunc(1.0);")
-            print(cursor.fetchone()[0])
+            self.assertEqual(cursor.fetchone()[0], 0.5)

@@ -25,13 +25,12 @@ typedef struct {
 
 typedef enum {
  monetdbe_bool, monetdbe_int8_t, monetdbe_int16_t, monetdbe_int32_t, monetdbe_int64_t,
- {% if HAVE_HGE %}
- monetdbe_int128_t,
- {% endif %}
  monetdbe_size_t, monetdbe_float, monetdbe_double,
  monetdbe_str, monetdbe_blob,
  monetdbe_date, monetdbe_time, monetdbe_timestamp,
- monetdbe_type_unknown
+ monetdbe_type_unknown,
+ /* the values depend on MonetDB being built with 128 bit integers */
+ ...
 } monetdbe_types;
 
 typedef struct {
@@ -82,33 +81,12 @@ typedef struct {
  int querytimeout;
  int sessiontimeout;
  int nr_threads;
-{% if newer_then_dec2023 %}
  bool no_int128;
-{% endif %}
  monetdbe_remote* remote;
  monetdbe_mapi_server* mapi_server;
  const char *trace_file;
+ ...;
 } monetdbe_options;
-
-{% set monetdbe_sql_type = 'monetdbe_sql_type sql_type;' %}
-
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} int8_t *data; size_t count; char *name; int8_t null_value; double scale; int (*is_null)(int8_t *value); } monetdbe_column_bool;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} int8_t *data; size_t count; char *name; int8_t null_value; double scale; int (*is_null)(int8_t *value); } monetdbe_column_int8_t;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} int16_t *data; size_t count; char *name; int16_t null_value; double scale; int (*is_null)(int16_t *value); } monetdbe_column_int16_t;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} int32_t *data; size_t count; char *name; int32_t null_value; double scale; int (*is_null)(int32_t *value); } monetdbe_column_int32_t;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} int64_t *data; size_t count; char *name; int64_t null_value; double scale; int (*is_null)(int64_t *value); } monetdbe_column_int64_t;
-
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} size_t *data; size_t count; char *name; size_t null_value; double scale; int (*is_null)(size_t *value); } monetdbe_column_size_t;
-
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} float *data; size_t count; char *name; float null_value; double scale; int (*is_null)(float *value); } monetdbe_column_float;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} double *data; size_t count; char *name; double null_value; double scale; int (*is_null)(double *value); } monetdbe_column_double;
-
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} char * *data; size_t count; char *name; char * null_value; double scale; int (*is_null)(char * *value); } monetdbe_column_str;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} monetdbe_data_blob *data; size_t count; char *name; monetdbe_data_blob null_value; double scale; int (*is_null)(monetdbe_data_blob *value); } monetdbe_column_blob;
-
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} monetdbe_data_date *data; size_t count; char *name; monetdbe_data_date null_value; double scale; int (*is_null)(monetdbe_data_date *value); } monetdbe_column_date;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} monetdbe_data_time *data; size_t count; char *name; monetdbe_data_time null_value; double scale; int (*is_null)(monetdbe_data_time *value); } monetdbe_column_time;
-typedef struct { monetdbe_types type; {{monetdbe_sql_type}} monetdbe_data_timestamp *data; size_t count; char *name; monetdbe_data_timestamp null_value; double scale; int (*is_null)(monetdbe_data_timestamp *value); } monetdbe_column_timestamp;
 
 extern const char *monetdbe_version(void);
 
@@ -136,13 +114,15 @@ extern const void* monetdbe_null(monetdbe_database dbhdl, monetdbe_types t);
 
 extern char* monetdbe_get_columns(monetdbe_database dbhdl, const char* schema_name, const char *table_name, size_t *column_count, monetdbe_column **columns);
 
-{% if newer_then_dec2023 %}
-extern char* monetdbe_load_extension(monetdbe_database dbhdl, char *file);
-{% endif %}
+extern char* monetdbe_load_extension(monetdbe_database dbhdl, const char *file);
 
 extern char* monetdbe_dump_database(monetdbe_database dbhdl, const char *backupfile);
 extern char* monetdbe_dump_table(monetdbe_database dbhdl, const char *schema_name, const char *table_name, const char *backupfile);
 
-extern void initialize_string_array_from_numpy(char** restrict output, size_t size, char* restrict numpy_string_input, size_t stride_length, bool* restrict mask);
-extern void initialize_timestamp_array_from_numpy(monetdbe_database dbhdl, void* restrict output, const size_t size, int64_t* restrict numpy_datetime_input, char const *unit_string, const monetdbe_types type);
 extern const char* monetdbe_get_mapi_port(void);
+
+/* helpers defined in native_utilities.c */
+static int mbe_int128_type(void);
+static void mbe_split_strings(char **output, size_t count, char *joined, const char *mask);
+static size_t mbe_joined_size(char **strings, size_t count);
+static void mbe_join_strings(char **strings, size_t count, char *output);

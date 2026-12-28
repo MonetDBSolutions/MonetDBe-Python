@@ -1,6 +1,8 @@
 import unittest
-import monetdbe
+
 import pymonetdb  # type: ignore
+
+import monetdbe
 
 
 class TestMapi(unittest.TestCase):

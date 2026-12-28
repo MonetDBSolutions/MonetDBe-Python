@@ -1,12 +1,13 @@
 from datetime import datetime
-from typing import List, Any
-from unittest import TestCase
 from math import isnan
+from typing import Any, List
+from unittest import TestCase
 
 import numpy as np
 import numpy.ma as ma
 from pandas import DataFrame
-from monetdbe import connect, Timestamp
+
+from monetdbe import Timestamp, connect
 
 
 def connect_and_execute(values: List[Any], type: str) -> DataFrame:
