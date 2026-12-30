@@ -1,2 +1,6 @@
-include monetdbe/_cffi/embed.h.j2
+include CHANGELOG.md
+include monetdbe/_cffi/embed.h
 include monetdbe/_cffi/native_utilities.c
+include engine/build.py
+recursive-include engine/patches *.patch
+recursive-include tests *.py

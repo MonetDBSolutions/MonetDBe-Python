@@ -1,7 +1,8 @@
-from monetdbe import connect
-from unittest import TestCase
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from monetdbe import connect
 
 
 class TestCsv(TestCase):

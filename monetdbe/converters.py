@@ -1,51 +1,39 @@
-from datetime import datetime, date
+"""
+Support for storing custom Python types in the database, and getting them back.
+"""
+from collections.abc import Callable
+from typing import Any
 
+# to be combined in the detect_types argument of connect()
 PARSE_DECLTYPES = 1
 PARSE_COLNAMES = 2
-converters = {}
-adapters = {}
 
 
-def register_adapter(k, v):
-    global adapters
-    adapters[k] = v
+class PrepareProtocol:
+    """
+    SQLite has a PrepareProtocol class that is passed to a values __conform__ method if it exists.
+
+    This is not well documented, and the __conform__ method seems rejected in PEP 246. Still, the SQLite
+    documentation mentions this
+    """
 
 
-def register_converter(k, v):
-    global converters
-    converters[k] = v
+converters: dict[str, Callable[[bytes], Any]] = {}
+adapters: dict[tuple[type, type], Callable[[Any], Any]] = {}
 
 
-def register_adapters_and_converters():
-    def adapt_date(val):
-        return val.isoformat()
-
-    def adapt_datetime(val):
-        return val.isoformat(" ")
-
-    def convert_date(val):
-        return date(*map(int, val.split(b"-")))
-
-    def convert_timestamp(val):
-        datepart, timepart = val.split(b" ")
-        year, month, day = map(int, datepart.split(b"-"))
-        timepart_full = timepart.split(b".")
-        hours, minutes, seconds = map(int, timepart_full[0].split(b":"))
-        if len(timepart_full) == 2:
-            microseconds = int('{:0<6.6}'.format(timepart_full[1].decode()))
-        else:
-            microseconds = 0
-
-        val = datetime(year, month, day, hours, minutes, seconds, microseconds)
-        return val
-
-    register_adapter(date, adapt_date)
-    register_adapter(datetime, adapt_datetime)
-    register_converter("date", convert_date)
-    register_converter("timestamp", convert_timestamp)
+def register_adapter(type_: type, adapter: Callable[[Any], Any]) -> None:
+    """
+    Register a function that converts a Python type into one of the types that are supported by MonetDBe.
+    """
+    adapters[(type_, PrepareProtocol)] = adapter
 
 
-register_adapters_and_converters()
+def register_converter(typename: str, converter: Callable[[bytes], Any]) -> None:
+    """
+    Register a function that converts a value from the database into a custom Python type.
 
-# Clean up namespace
-del register_adapters_and_converters
+    The function is called with a bytes object for all values of the given SQL type if PARSE_DECLTYPES is enabled in the
+    detect_types argument of connect(), and for all columns with a name like `x [typename]` if PARSE_COLNAMES is.
+    """
+    converters[typename.upper()] = converter

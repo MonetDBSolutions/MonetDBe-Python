@@ -22,7 +22,6 @@
 # 3. This notice may not be removed or altered from any source distribution.
 
 import unittest
-
 from os import unlink
 from tempfile import NamedTemporaryFile
 

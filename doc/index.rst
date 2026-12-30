@@ -11,8 +11,9 @@ Welcome to monetdbe's documentation!
    :caption: Contents:
 
    introduction
-   migrations
    installation
+   usage
+   migrations
    API
    developer
 

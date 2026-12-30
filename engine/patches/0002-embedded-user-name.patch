@@ -1,0 +1,45 @@
+Give the client of an embedded connection a user name
+
+The query log (sys.querylog_enable) and sys.queue crash if there is none.
+
+diff --git a/tools/monetdbe/monetdbe.c b/tools/monetdbe/monetdbe.c
+index 18811cd..5fc83d8 100644
+--- a/tools/monetdbe/monetdbe.c
++++ b/tools/monetdbe/monetdbe.c
+@@ -588,6 +588,9 @@ monetdbe_open_internal(monetdbe_database_internal *mdbe, monetdbe_options *opts
+ 		goto cleanup;
+ 	}
+ 	m->no_int128 = opts?opts->no_int128:false;
++	/* the query log stores the user name of the client and crashes on NULL */
++	if (!mdbe->c->username && !(mdbe->c->username = GDKstrdup("monetdb")))
++		set_error(mdbe, createException(MAL, "monetdbe.monetdbe_open_internal", MAL_MALLOC_FAIL));
+ cleanup:
+ 	if (mdbe->msg)
+ 		return -2;
+diff --git a/monetdb5/modules/mal/sysmon.c b/monetdb5/modules/mal/sysmon.c
+index 0cf3593..3065f70 100644
+--- a/monetdb5/modules/mal/sysmon.c
++++ b/monetdb5/modules/mal/sysmon.c
+@@ -250,7 +250,7 @@ SYSMONqueue(Client cntxt, MalBlkPtr mb, MalStkPtr stk, InstrPtr pci)
+ 		   Either:
+ 		   SYSADMIN calls sys.queue("ALL") or SYSADMIN calls sys.queue(USER)
+ 		   or any user calls sys.queue() to retrieve its own queue. */
+-		if (QRYqueue[i].query &&
++		if (QRYqueue[i].query && QRYqueue[i].username && cntxt->username &&
+ 			((admin && getall) ||
+ 			 (admin && strcmp(QRYqueue[i].username, userqueue) == 0) ||
+ 			 ((admin == false)
+diff --git a/monetdb5/mal/mal_runtime.c b/monetdb5/mal/mal_runtime.c
+index b1e4ca3..fe0909c 100644
+--- a/monetdb5/mal/mal_runtime.c
++++ b/monetdb5/mal/mal_runtime.c
+@@ -254,8 +257,7 @@ runtimeProfileInit(Client cntxt, MalBlkPtr mb, MalStkPtr stk)
+ 			GDKfree(QRYqueue[j].query);
+ 			QRYqueue[j].query = GDKstrdup(q);	/* NULL in, NULL out */
+ 			GDKfree(QRYqueue[j].username);
+-			if (!GDKembedded())
+-				QRYqueue[j].username = GDKstrdup(cntxt->username);
++			QRYqueue[j].username = GDKstrdup(cntxt->username);	/* NULL in, NULL out */
+ 			QRYqueue[j].idx = cntxt->idx;
+ 			/* give the MB upperbound by addition of 1 MB */
+ 			QRYqueue[j].memory = 1 + (int) (stk->memory / LL_CONSTANT(1048576));	/* Convert to MB */

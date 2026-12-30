@@ -1,416 +1,365 @@
-import logging
-from _warnings import warn
+"""
+A thin object oriented layer on top of the MonetDBe C API.
+"""
+import ctypes
+import os
+from collections.abc import Mapping, Sequence
+from datetime import timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Optional, Tuple, Any, Mapping, Iterator, Dict, TYPE_CHECKING
-from decimal import Decimal
-from collections import namedtuple
+from sys import is_finalizing
+from time import monotonic
+from typing import Any
 
 import numpy as np
-from monetdbe._lowlevel import ffi, lib
+
 from monetdbe import exceptions
-from monetdbe._cffi.convert import make_string, monet_c_type_map, extract, numpy_monetdb_map, precision_warning, timestamp_to_date, get_null_value
-from monetdbe._cffi.convert.bind import monetdbe_decimal_to_bte, monetdbe_decimal_to_sht, monetdbe_decimal_to_int, monetdbe_decimal_to_lng, prepare_bind
+from monetdbe._cffi.append import ColumnBuffer, TableColumn, fill_column
+from monetdbe._cffi.bind import ParameterInfo, bind
+from monetdbe._cffi.convert import Column
+from monetdbe._cffi.engine import close_database, engine, open_database, thread_state
 from monetdbe._cffi.errors import check_error
-from monetdbe._cffi.types_ import monetdbe_result, monetdbe_database, monetdbe_column, monetdbe_statement
-from monetdbe._cffi.branch import newer_then_dec2023
-
-if TYPE_CHECKING:
-    from monetdbe.connection import Connection
-
-_logger = logging.getLogger(__name__)
-
-
-def result_fetch(result: monetdbe_result, column: int) -> monetdbe_column:
-    p_rcol = ffi.new("monetdbe_column **")
-    check_error(lib.monetdbe_result_fetch(result, p_rcol, column))
-    return p_rcol[0]
-
-
-def result_fetch_numpy(result: monetdbe_result) -> Mapping[str, np.ndarray]:
-    result_dict: Dict[str, np.ndarray] = {}
-    for c in range(result.ncols):
-        rcol = result_fetch(result, c)
-        name = make_string(rcol.name)
-        type_info = monet_c_type_map[rcol.type]
-
-        np_mask = np.ma.nomask  # type: ignore[attr-defined]
-        # for non float/int we for now first make a numpy object array which we then convert to the right numpy type
-        if type_info.numpy_type.type == np.object_:
-            values = [extract(rcol, r) for r in range(result.nrows)]
-            np_col: np.ndarray = np.array(values)
-            np_mask = np.array([v is None for v in values])  # type: ignore
-            if rcol.type == lib.monetdbe_str:
-                np_col = np_col.astype(str)
-            elif rcol.type == lib.monetdbe_date:
-                np_col = np_col.astype('datetime64[D]')  # type: ignore
-            elif rcol.type == lib.monetdbe_time:
-                warn("Not converting column with type column since no proper numpy equivalent")
-            elif rcol.type == lib.monetdbe_timestamp:
-                np_col = np_col.astype('datetime64[ms]')  # type: ignore
-        else:
-            buffer_size = result.nrows * type_info.numpy_type.itemsize  # type: ignore
-            c_buffer = ffi.buffer(rcol.data, buffer_size)
-            np_col = np.frombuffer(c_buffer, dtype=type_info.numpy_type)  # type: ignore
-            np_mask = np_col == get_null_value(rcol)
-
-        masked: np.ndarray = np.ma.masked_array(np_col, mask=np_mask)
-
-        result_dict[name] = masked
-    return result_dict
-
-
-def get_autocommit() -> bool:
-    value = ffi.new("int *")
-    check_error(lib.monetdbe_get_autocommit(value))
-    return bool(value[0])
-
-
-TypeInfo = namedtuple('TypeInfo', ('impl_type', 'sql_type', 'scale'))
-
-
-def bind(statement: monetdbe_statement, data: Any, parameter_nr: int, type_info=None) -> None:
-    try:
-        _type_info = type_info[parameter_nr]
-        if _type_info.sql_type == 'decimal':
-            d = int(Decimal(data) * (Decimal(10) ** _type_info.scale))
-            if _type_info.impl_type == 'bte':
-                prepared = monetdbe_decimal_to_bte(d)
-            elif _type_info.impl_type == 'sht':
-                prepared = monetdbe_decimal_to_sht(d)
-            elif _type_info.impl_type == 'int':
-                prepared = monetdbe_decimal_to_int(d)
-            elif _type_info.impl_type == 'lng':
-                prepared = monetdbe_decimal_to_lng(d)
-            else:
-                raise NotImplementedError("Unknown decimal implementation type")
-        else:
-            prepared = prepare_bind(data)
-    except IndexError as e:
-        from monetdbe import exceptions
-        raise exceptions.ProgrammingError from e
-    check_error(lib.monetdbe_bind(statement, prepared, parameter_nr))
-
-
-def execute(statement: monetdbe_statement, make_result: bool = False) -> Tuple[monetdbe_result, int]:
-    if make_result:
-        p_result = ffi.new("monetdbe_result **")
-    else:
-        p_result = ffi.NULL
-
-    affected_rows = ffi.new("monetdbe_cnt *")
-    check_error(lib.monetdbe_execute(statement, p_result, affected_rows))
-
-    if make_result:
-        result = p_result[0]
-    else:
-        result = None
-
-    return result, affected_rows[0]
+from monetdbe._lowlevel import ffi, lib
 
 
 def version() -> str:
     return ffi.string(lib.monetdbe_version()).decode()
 
 
+def encode(text: str) -> bytes:
+    if '\0' in text:
+        raise ValueError("MonetDB doesn't support null characters in a string")
+    return text.encode()
+
+
+class Result:
+    """
+    The result of a single query. Independent of the other results of a connection.
+    """
+
+    _key: int | None = None
+
+    def __init__(self, internal: 'Internal', raw: Any):
+        self._internal = internal
+        self._key = internal.register_result(raw)
+        self.count: int = raw.nrows
+        self.last_id: int = raw.last_id
+        self.columns: list[Column] = []
+        p_column = ffi.new("monetdbe_column **")
+        for index in range(raw.ncols):
+            check_error(lib.monetdbe_result_fetch(raw, p_column, index))
+            self.columns.append(Column(internal.database, p_column[0], self.count, internal.timezone))
+
+    def close(self) -> None:
+        self.columns = []
+        key, self._key = self._key, None
+        if key is not None:
+            self._internal.cleanup_result(key)
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class Statement:
+    """
+    A prepared statement.
+    """
+
+    def __init__(self, internal: 'Internal', query: str):
+        self._internal = internal
+        p_statement = ffi.new("monetdbe_statement **")
+        p_result = ffi.new("monetdbe_result **")
+        check_error(lib.monetdbe_prepare(internal.database, encode(query), p_statement, p_result))
+        self._raw = p_statement[0]
+        self.parameters: list[ParameterInfo] = []
+        if p_result[0]:
+            description = Result(internal, p_result[0])
+            values = {column.info.name: column.to_list() for column in description.columns}
+            description.close()
+            # the output columns are also listed, and these do have a name
+            rows = zip(values['type'], values['digits'], values['scale'], values['column'])
+            types = [(type_, digits, scale) for type_, digits, scale, column in rows if column is None]
+            count = self._raw.nparam
+            if count:
+                self.parameters = [ParameterInfo(self._raw.type[i], *types[len(types) - count + i])
+                                   for i in range(count)]
+
+    def bind(self, parameters: Sequence[Any]) -> None:
+        for index, (value, info) in enumerate(zip(parameters, self.parameters)):
+            bind(self._raw, value, index, info)
+
+    def execute(self) -> int:
+        """
+        Returns: the number of affected rows
+        """
+        affected_rows = ffi.new("monetdbe_cnt *", -1)
+        check_error(lib.monetdbe_execute(self._raw, ffi.NULL, affected_rows))
+        return affected_rows[0]
+
+    def close(self) -> None:
+        raw, self._raw = self._raw, None
+        if raw and self._internal.is_open:
+            check_error(lib.monetdbe_cleanup_statement(self._internal.database, raw))
+
+
 class Internal:
-    _active_context: Optional['Internal'] = None
-    _active_connection: Optional['Connection'] = None
-    _monetdbe_database: Optional[monetdbe_database] = None
+    """
+    A connection to the database.
+    """
 
     def __init__(
             self,
-            connection: "Connection",
-            dbdir: Optional[Path] = None,
+            dbdir: Path | None = None,
             memorylimit: int = 0,
             querytimeout: int = 0,
             sessiontimeout: int = 0,
             nr_threads: int = 0,
-            have_hge: bool = False,
-            mapi_server_host: Optional[str] = None,
-            mapi_server_usock: Optional[Path] = None,
-            mapi_server_port: Optional[int] = None,
+            mapi_server_host: str | None = None,
+            mapi_server_port: int | None = None,
+            mapi_server_usock: Path | None = None,
+            trace_file: Path | None = None,
     ):
-        self._connection = connection
-        self.dbdir = dbdir
-        self.memorylimit = memorylimit
-        self.querytimeout = querytimeout
-        self.sessiontimeout = sessiontimeout
-        self.nr_threads = nr_threads
-        self.have_hge = have_hge
-        self.mapi_server_host = mapi_server_host
-        self.mapi_server_usock = mapi_server_usock
-        self.mapi_server_port = mapi_server_port
-        self._switch()
-        self._monetdbe_database = self.open()
+        self._database: Any = None
+        self._deadline: float | None = None
+        self._results: dict[int, Any] = {}
+        self._pid = os.getpid()
+        self._guard_token = thread_state.guard.token
+        self._orphans = thread_state.guard.orphans
+        self._has_port = mapi_server_host != "none" and bool(
+            mapi_server_host or mapi_server_usock or mapi_server_port is not None)
+        self.timezone: tzinfo = timezone.utc
 
-    @classmethod
-    def set_active_context(cls, active_context: Optional['Internal']):
-        cls._active_context = active_context
+        keep_alive: list[Any] = []
 
-    def set_monetdbe_database(self, connection: Optional[monetdbe_database]):
-        self._monetdbe_database = connection
+        def string(value: Any) -> Any:
+            if value is None:
+                return ffi.NULL
+            keep_alive.append(ffi.new("char[]", encode(str(value))))
+            return keep_alive[-1]
 
-    def __del__(self):
-        if self._active_context == self:
-            # only close if we are deleting the active context
-            self.close()
+        options = ffi.new("monetdbe_options *")
+        options.memorylimit = memorylimit
+        options.nr_threads = nr_threads
+        options.trace_file = string(trace_file)
+        if mapi_server_host or mapi_server_usock or mapi_server_port is not None:
+            server = ffi.new("monetdbe_mapi_server *")
+            keep_alive.append(server)
+            server.host = string(mapi_server_host)
+            server.port = string(mapi_server_port)
+            server.usock = string(mapi_server_usock)
+            options.mapi_server = server
 
-    def _switch(self):
-        if self._active_context == self:
+        thread_state.guard.reap()
+        url = None if dbdir is None else str(dbdir)
+        engine.acquire(url, options)
+        try:
+            self._database = open_database(url, options)
+        except BaseException:
+            engine.release()
+            raise
+        thread_state.guard.connections.add(self)
+        # MonetDBe has options for this, but these use microseconds. And closing an expired session doesn't work.
+        self._deadline = monotonic() + sessiontimeout if sessiontimeout else None
+        if querytimeout:
+            try:
+                self.query(f"CALL sys.setquerytimeout({int(querytimeout)})")
+            except BaseException:
+                self.shutdown()
+                raise
+
+    def __del__(self) -> None:
+        if not getattr(self, '_database', None) or self._pid != os.getpid():
             return
-
-        self.set_active_context(self)
-
-    def cleanup_result(self, result: monetdbe_result):
-        self._switch()
-        _logger.info("cleanup_result called")
-        if result and self._monetdbe_database:
-            check_error(lib.monetdbe_cleanup_result(self._monetdbe_database, result))
-
-    def open(self) -> monetdbe_database:
-
-        if not self.dbdir:
-            url = ffi.NULL
+        if self._owned_by_current_thread():
+            self.shutdown()
         else:
-            url = str(self.dbdir.resolve().absolute()).encode()
+            # only the thread that opened the database can close it
+            database, results = self._database, self._results
+            self._orphans.append(lambda: _shutdown(database, results))
 
-        p_monetdbe_database = ffi.new("monetdbe_database *")
+    def _owned_by_current_thread(self) -> bool:
+        return thread_state.guard.token is self._guard_token
 
-        p_options = ffi.new("monetdbe_options *")
-        p_options.memorylimit = self.memorylimit
-        p_options.querytimeout = self.querytimeout
-        p_options.sessiontimeout = self.sessiontimeout
-        p_options.nr_threads = self.nr_threads
-        if newer_then_dec2023:
-            p_options.no_int128 = 1
-        p_options.mapi_server = ffi.NULL
+    @property
+    def is_open(self) -> bool:
+        return self._database is not None
 
-        cffi_objects = list()  # keep weak references to cffi objects alive
-
-        def intialize_mapi_server_option():
-            _mapi_server = ffi.new("monetdbe_mapi_server *")
-            p_options.mapi_server = _mapi_server
-            cffi_objects.append(_mapi_server)
-            p_options.mapi_server.host = ffi.NULL
-            p_options.mapi_server.port = ffi.NULL
-            p_options.mapi_server.usock = ffi.NULL
-
-        if self.mapi_server_host:
-            if not p_options.mapi_server:
-                intialize_mapi_server_option()
-            _mapi_server_host = ffi.new("char[]", self.mapi_server_host.encode())
-            p_options.mapi_server.host = _mapi_server_host
-            cffi_objects.append(_mapi_server_host)
-
-        if self.mapi_server_port or (self.mapi_server_port == 0):
-            if not p_options.mapi_server:
-                intialize_mapi_server_option()
-            _mapi_server_port = ffi.new("char[]", str(self.mapi_server_port).encode())
-            p_options.mapi_server.port = _mapi_server_port
-            cffi_objects.append(_mapi_server_port)
-
-        if self.mapi_server_usock:
-            if not p_options.mapi_server:
-                intialize_mapi_server_option()
-            _mapi_server_usock = ffi.new("char[]", str(self.mapi_server_usock.resolve().absolute()).encode())
-            p_options.mapi_server.usock = _mapi_server_usock
-            cffi_objects.append(_mapi_server_usock)
-
-        result_code = lib.monetdbe_open(p_monetdbe_database, url, p_options)
-        connection = p_monetdbe_database[0]
-
-        errors = {
-            0: "OK",
-            -1: "Allocation failed",
-            -2: "Error in DB",
-        }
-
-        if result_code:
-            if result_code == -2:
-                error = ffi.string(lib.monetdbe_error(connection)).decode()
-                lib.monetdbe_close(connection)
-            else:
-                error = errors.get(result_code, "unknown error")
-            msg = f"Failed to open database: {error} (code {result_code})"
-            raise exceptions.OperationalError(msg)
-
-        return connection
+    @property
+    def database(self) -> Any:
+        """
+        The low level handle. Verifies that we are allowed to use it.
+        """
+        if self._database is None:
+            raise exceptions.ProgrammingError("The connection has been closed")
+        if not self._owned_by_current_thread():
+            raise exceptions.ProgrammingError(
+                "MonetDBe objects created in a thread can only be used in that same thread. "
+                "Open a new connection to the same database in every thread.")
+        if self._pid != os.getpid():
+            raise exceptions.ProgrammingError("A connection can't be used in a forked process")
+        if self._deadline and monotonic() > self._deadline:
+            raise exceptions.OperationalError("The session timeout is expired")
+        if self._orphans:
+            thread_state.guard.reap()
+        return self._database
 
     def close(self) -> None:
-        self._switch()
-        if self._monetdbe_database:
-            if lib.monetdbe_close(self._monetdbe_database):
-                raise exceptions.OperationalError("Failed to close database")
-            self.set_monetdbe_database(None)
+        if self._database is not None:
+            self._deadline = None
+            _ = self.database  # check if we are allowed to do this
+            self.shutdown()
 
-        if self._active_context:
-            self.set_active_context(None)
+    def shutdown(self) -> None:
+        """
+        Close the connection. Should be called from the thread that opened it.
+        """
+        database, self._database = self._database, None
+        results, self._results = self._results, {}
+        if database is not None:
+            _shutdown(database, results)
 
-    def query(self, query: str, make_result: bool = False) -> Tuple[Optional[Any], int]:
+    def register_result(self, raw: Any) -> int:
+        key = int(ffi.cast("uintptr_t", raw))
+        self._results[key] = raw
+        return key
+
+    def cleanup_result(self, key: int) -> None:
+        if self._database is None or self._pid != os.getpid():
+            return  # already done when the connection was closed
+        if not self._owned_by_current_thread():
+            self._orphans.append(lambda: self.cleanup_result(key))
+            return
+        raw = self._results.pop(key, None)
+        if raw is not None:
+            lib.monetdbe_cleanup_result(self._database, raw)
+
+    def query(self, query: str) -> tuple[Result | None, int]:
         """
         Execute a query.
 
-        Args:
-            query: the query
-            make_result: Create and return a result object. If enabled, you need to call cleanup_result on the
-                          result afterwards
-
-        returns:
-            result, affected_rows
-
+        Returns:
+            The result, if there is any, and the number of affected rows. The latter is -1 if this is not known.
         """
-        self._switch()
-        if make_result:
-            p_result = ffi.new("monetdbe_result **")
-        else:
-            p_result = ffi.NULL
-
-        affected_rows = ffi.new("monetdbe_cnt *")
-        check_error(lib.monetdbe_query(self._monetdbe_database, query.encode(), p_result, affected_rows))
-
-        if make_result:
-            result = p_result[0]
-        else:
-            result = None
-
+        p_result = ffi.new("monetdbe_result **")
+        affected_rows = ffi.new("monetdbe_cnt *", -1)
+        check_error(lib.monetdbe_query(self.database, encode(query), p_result, affected_rows))
+        result = Result(self, p_result[0]) if p_result[0] else None
         return result, affected_rows[0]
 
+    def fetch(self, query: str) -> list[tuple[Any, ...]]:
+        """
+        Execute a query and return all rows.
+        """
+        result, _ = self.query(query)
+        if not result:
+            return []
+        rows = list(zip(*[column.to_list() for column in result.columns]))
+        result.close()
+        return rows
+
+    def prepare(self, query: str) -> Statement:
+        return Statement(self, query)
+
     def set_autocommit(self, value: bool) -> None:
-        self._switch()
-        check_error(lib.monetdbe_set_autocommit(self._monetdbe_database, int(value)))
+        check_error(lib.monetdbe_set_autocommit(self.database, int(value)))
+
+    def get_autocommit(self) -> bool:
+        value = ffi.new("int *")
+        check_error(lib.monetdbe_get_autocommit(self.database, value))
+        return bool(value[0])
 
     def in_transaction(self) -> bool:
-        self._switch()
-        return bool(lib.monetdbe_in_transaction(self._monetdbe_database))
+        return bool(lib.monetdbe_in_transaction(self.database))
 
-    def append(self, table: str, data: Mapping[str, np.ndarray], schema: str = 'sys') -> None:
+    def set_timezone(self, offset: timedelta) -> None:
         """
-        Directly append an array structure
+        Set the time zone of the session. All time stamps with a time zone we return will be in this time zone.
         """
-        self._switch()
-        n_columns = len(data)
-        existing_columns = list(self.get_columns(schema=schema, table=table))
-        existing_names, existing_types = zip(*existing_columns)
-        if not set(existing_names) == set(data.keys()):
-            error = f"Appended column names ({', '.join(str(i) for i in data.keys())}) " \
-                f"don't match existing column names ({', '.join(existing_names)})"
-            raise exceptions.ProgrammingError(error)
+        minutes = round(offset.total_seconds() / 60)
+        sign = '-' if minutes < 0 else '+'
+        hours, minutes_ = divmod(abs(minutes), 60)
+        self.query(f"SET TIME ZONE INTERVAL '{sign}{hours:02d}:{minutes_:02d}' HOUR TO MINUTE")
+        self.timezone = timezone(timedelta(minutes=minutes))
 
-        work_columns = ffi.new(f'monetdbe_column * [{n_columns}]')
-        work_objs = []
-        cffi_objects = list()  # keep weak references to cffi objects alive
-        for column_num, (column_name, existing_type) in enumerate(existing_columns):
-            column_values = data[column_name]
-            work_column = ffi.new('monetdbe_column *')
-            type_info = numpy_monetdb_map(column_values.dtype)
+    def get_columns(self, table: str, schema: str = 'sys') -> list[tuple[str, int]]:
+        """
+        Returns: the name and the low level type of every column in a table
+        """
+        p_count = ffi.new('size_t *')
+        p_columns = ffi.new('monetdbe_column **')
+        check_error(lib.monetdbe_get_columns(self.database, encode(schema), encode(table), p_count, p_columns))
+        return [(ffi.string(p_columns[0][i].name).decode(), p_columns[0][i].type) for i in range(p_count[0])]
 
-            # try to convert the values if types don't match
-            if type_info.c_type != existing_type:
-                if type_info.c_type == lib.monetdbe_timestamp and existing_type == lib.monetdbe_date and np.issubdtype(column_values.dtype, np.datetime64):
-                    """
-                    We are going to cast to a monetdbe_date and
-                    consider monetdbe_timestamp as a 'base type' to signal this.
-                    """
-                    type_info = timestamp_to_date()
-                else:
-                    precision_warning(type_info.c_type, existing_type)
-                    to_numpy_type = monet_c_type_map[existing_type].numpy_type
-                    try:
-                        column_values = column_values.astype(to_numpy_type)
-                        type_info = numpy_monetdb_map(column_values.dtype)
-                    except Exception as e:
-                        existing_type_string = monet_c_type_map[existing_type].c_string_type
-                        error = f"Can't convert '{type_info.c_string_type}' " \
-                            f"to type '{existing_type_string}' for column '{column_name}': {e} "
-                        raise ValueError(error)
+    def append(self, table: str, data: Mapping[str, Any], schema: str = 'sys') -> int:
+        """
+        Append columns to a table. This is a lot faster than using INSERT statements.
 
-            work_column.type = type_info.c_type
-            work_column.count = column_values.shape[0]
-            work_column.name = ffi.new('char[]', column_name.encode())
-            if type_info.numpy_type.kind == 'M':
-                t = ffi.new('monetdbe_data_timestamp[]', work_column.count)
-                cffi_objects.append(t)
-                unit = np.datetime_data(column_values.dtype)[0].encode()
-                p = ffi.from_buffer("int64_t*", column_values)
+        Returns: the number of appended rows
+        """
+        from monetdbe.monetize import monet_identifier_escape
 
-                lib.initialize_timestamp_array_from_numpy(self._monetdbe_database, t, work_column.count, p, unit, existing_type)
-                work_column.data = t
-            elif type_info.numpy_type.kind == 'U':
-                # first massage the numpy array of unicode into a matrix of null terminated rows of bytes.
-                m = ffi.from_buffer("bool*", column_values.mask) if np.ma.isMaskedArray(column_values) else 0  # type: ignore[attr-defined]
-                cffi_objects.append(m)
-                v = np.char.encode(column_values).view('b').reshape((work_column.count, -1))
-                v = np.c_[v, np.zeros(work_column.count, dtype=np.int8)]
-                stride_length = v.shape[1]
-                cffi_objects.append(v)
-                t = ffi.new('char*[]', work_column.count)
-                cffi_objects.append(t)
-                p = ffi.from_buffer("char*", v)
-                cffi_objects.append(p)
-                lib.initialize_string_array_from_numpy(t, work_column.count, p, stride_length, ffi.cast("bool*", m))
-                work_column.data = t
-            else:
-                if not column_values.flags.c_contiguous:  # Checks if the array is C-contiguous
-                    column_values = np.ascontiguousarray(column_values)  # Converts the array to C-contiguous
-                p = ffi.from_buffer(f"{type_info.c_string_type}*", column_values)
-                cffi_objects.append(p)
-                work_column.data = p
-            work_columns[column_num] = work_column
-            work_objs.append(work_column)
-        check_error(lib.monetdbe_append(self._monetdbe_database, schema.encode(),
-                                        table.encode(), work_columns, n_columns))
+        # the API doesn't give us the digits and scale of the columns in a table, but a result does
+        result, _ = self.query(f"SELECT * FROM {monet_identifier_escape(schema)}.{monet_identifier_escape(table)} "
+                               "WHERE false")
+        assert result
+        table_columns = [TableColumn(column.info, column.null) for column in result.columns]
+        result.close()
 
-    def prepare(self, query: str) -> monetdbe_statement:
-        self._switch()
+        names = [column.info.name for column in table_columns]
+        if set(names) != set(data):
+            raise exceptions.ProgrammingError(
+                f"Appended column names ({', '.join(str(i) for i in data)}) "
+                f"don't match existing column names ({', '.join(names)})")
 
-        stmt = ffi.new("monetdbe_statement **")
-        p_result = ffi.new("monetdbe_result **")
-        check_error(lib.monetdbe_prepare(self._monetdbe_database, str(query).encode(), stmt, p_result))
+        arrays = [data[name] if isinstance(data[name], np.ndarray) else np.asarray(data[name]) for name in names]
+        counts = {len(array) if array.ndim == 1 else -1 for array in arrays}
+        if len(counts) != 1 or -1 in counts:
+            raise exceptions.ProgrammingError("The columns should be one dimensional and have the same length")
+        count = counts.pop()
 
-        input_parameter_info = list()
+        buffers: list[ColumnBuffer] = [fill_column(column, array) for column, array in zip(table_columns, arrays)]
+        if not count:
+            return 0
 
-        for r in range(p_result[0].nrows):
-            if (extract(result_fetch(p_result[0], 3), r)) is None:
-                row = TypeInfo(impl_type=extract(result_fetch(p_result[0], 6), r), sql_type=extract(result_fetch(p_result[0], 0), r), scale=extract(result_fetch(p_result[0], 2), r))
-                input_parameter_info.append(row)
-        self.cleanup_result(p_result[0])
+        columns = ffi.new("monetdbe_column[]", len(names))
+        pointers = ffi.new("monetdbe_column *[]", len(names))
+        encoded = [ffi.new("char[]", name.encode()) for name in names]
+        for i, (column, buffer) in enumerate(zip(table_columns, buffers)):
+            columns[i].type = column.info.c_type
+            columns[i].count = count
+            columns[i].name = encoded[i]
+            columns[i].data = ffi.cast("void *", buffer.pointer)
+            pointers[i] = ffi.addressof(columns, i)
+        check_error(lib.monetdbe_append(self.database, encode(schema), encode(table), pointers, len(names)))
+        return count
 
-        return stmt[0], input_parameter_info
+    def load_extension(self, path: Path) -> None:
+        # MonetDB only looks for modules in its own directories and doesn't complain if there is nothing there. Once the
+        # library is part of the process it finds the module by its name: lib_example.so contains the module example.
+        database = self.database
+        try:
+            ctypes.CDLL(str(path.resolve(strict=True)), mode=ctypes.RTLD_GLOBAL)
+        except OSError as e:
+            raise exceptions.OperationalError(f"Failed to load the extension: {e}") from e
+        name = path.name.split(".")[0].removeprefix("lib").removeprefix("_")
+        check_error(lib.monetdbe_load_extension(database, encode(name)))
 
-    def cleanup_statement(self, statement: monetdbe_statement) -> None:
-        self._switch()
-        lib.monetdbe_cleanup_statement(self._monetdbe_database, statement)
-
-    def load_extension(self, name: str):
-        if newer_then_dec2023:
-            lib.monetdbe_load_extension(self._monetdbe_database, str(name).encode())
-        return None
-
-    def dump_database(self, backupfile: Path):
-        # todo (gijs): use :)
-        lib.monetdbe_dump_database(self._monetdbe_database, str(backupfile).encode())
-
-    def dump_table(self, schema_name: str, table_name: str, backupfile: Path):
-        # todo (gijs): use :)
-        lib.monetdbe_dump_table(self._monetdbe_database, schema_name.encode(), table_name.encode(),
-                                str(backupfile).encode())
-
-    def get_columns(self, table: str, schema: str = 'sys') -> Iterator[Tuple[str, int]]:
-        self._switch()
-        count_p = ffi.new('size_t*')
-        columns_p = ffi.new('monetdbe_column**')
-
-        lib.monetdbe_get_columns(self._monetdbe_database, schema.encode(), table.encode(), count_p, columns_p)
-
-        for i in range(count_p[0]):
-            name = ffi.string(columns_p[0][i].name).decode()
-            type_ = columns_p[0][i].type
-            yield name, type_
-
-    def get_port(self) -> Optional[int]:
-        if self.mapi_server_host == "none":
+    def get_port(self) -> int | None:
+        """
+        The port other MonetDB clients can use to connect to this database.
+        """
+        _ = self.database  # raises an exception if closed
+        if not self._has_port:
             return None
-        if self.mapi_server_host or self.mapi_server_port or self.mapi_server_usock:
-            return int(ffi.string((lib.monetdbe_get_mapi_port())).decode())
+        port = lib.monetdbe_get_mapi_port()
+        return int(ffi.string(port)) if port else None
 
-        return None
+
+def _shutdown(database: Any, results: dict[int, Any]) -> None:
+    if is_finalizing():
+        return  # the background thread is already gone, and so are we
+    try:
+        for raw in results.values():
+            lib.monetdbe_cleanup_result(database, raw)
+        close_database(database)
+    finally:
+        engine.release()

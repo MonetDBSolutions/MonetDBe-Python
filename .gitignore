@@ -145,3 +145,8 @@ monetdbe/*.so
 monetdbe/_cffi/branch.py
 this_folder_can_be_removed
 
+
+# MonetDB, see engine/build.py
+engine/build/
+engine/install/
+monetdbe/*_generator.*

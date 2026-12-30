@@ -1,0 +1,2 @@
+# git on Windows changes the line endings by default, and patches do not apply then
+*.patch text eol=lf

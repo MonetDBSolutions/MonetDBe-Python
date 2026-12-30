@@ -16,21 +16,18 @@ The source code can be found at: https://github.com/monetdBSolutions/MonetDBe-Py
 
 # install
 
-you need:
+You need:
 
- * An up-to-date Linux, OSX or Windows 
- * pip `>= 19.3`
- * Python `>= 3.7`
+ * A recent 64-bit Linux, macOS or Windows
+ * Python `>= 3.10`
 
-to make sure you have a recent pip first upgrade pip:
-```
-$ pip install --upgrade pip
-```
-
-now you can install MonetDBe-Python with:
+Install MonetDBe-Python with:
 ```
 $ pip install monetdbe
 ```
+
+Some features need another package. Use `pip install monetdbe[pandas]` if you want to work with Pandas DataFrames, and
+`pip install monetdbe[server]` to also connect to MonetDB servers.
 
 
 # usage
@@ -40,22 +37,27 @@ an argument starts an in-memory storage instance:
 ```
 >>> from monetdbe import connect
 >>> con = connect()
->>> con.execute('select * from tables').fetchdf()
-      id               name  schema_id                                              query  type  system  commit_action  access  temporary
-0   2001            schemas       2000                                               None    10    True              0       0          0
-1   2007              types       2000                                               None    10    True              0       0          0
-2   2016          functions       2000                                               None    10    True              0       0          0
-3   2029               args       2000                                               None    10    True              0       0          0
-4   2038          sequences       2000                                               None    10    True              0       0          0
-..   ...                ...        ...                                                ...   ...     ...            ...     ...        ...
-81  6650       storagemodel       2000  create view sys.storagemodel as\nselect "schem...    11    True              0       0          0
-82  6661  tablestoragemodel       2000  create view sys.tablestoragemodel as\nselect "...    11    True              0       0          0
-83  6675         statistics       2000                                               None    10    True              0       0          0
-84  6734           compinfo       6698  create view logging.compinfo as select * from ...    11    True              0       0          0
-85  6739    systemfunctions       2000  create view sys.systemfunctions as select id a...    11    True              0       0          0
+>>> con.execute('select name, type, system from tables order by id limit 5').fetchdf()
+        name  type  system
+0    schemas    10    True
+1      types    10    True
+2  functions    10    True
+3       args    10    True
+4  sequences    10    True
 ```
 
-See a another simple example illustrating the Pandas support in this notebook:
+Give the name of a directory to store the data on disk:
+```
+>>> con = connect('path/to/database')
+>>> con.execute('create table test (id int, name varchar(10))')
+>>> con.executemany('insert into test values (?, ?)', [(1, 'one'), (2, 'two')])
+>>> con.commit()
+```
+
+Read [the documentation](https://monetdbe.readthedocs.io/) for more, and the [changelog](CHANGELOG.md) before you upgrade
+from an older version.
+
+See another simple example illustrating the Pandas support in this notebook:
 
 https://github.com/MonetDBSolutions/MonetDBe-Python/blob/master/notebooks/basic_example.ipynb
 

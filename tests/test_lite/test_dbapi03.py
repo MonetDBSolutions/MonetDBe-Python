@@ -121,7 +121,6 @@ class TestShutdown:
         with pytest.raises(IndexError):
             monetdbe_cursor.scroll(20)
 
-    @pytest.mark.xfail(reason="We do not implement correctly the iterator protocol for py27")
     def test_cursor_iteration_protocol(self, monetdbe_cursor):
         monetdbe_cursor.execute("SELECT * FROM integers WHERE i IS NOT NULL")
 

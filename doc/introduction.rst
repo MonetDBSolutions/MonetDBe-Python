@@ -25,11 +25,10 @@ the toolchest of a power database engine to relieve the programmer from these la
 We followed a test-driven approach by starting with the test suite for Python/SQLite 3 and working our way through all
 the unit tests covered. The complete list is included in the .../tests directory. Several tests where skipped, because
 they are too tightly coupled with the SQLite semantics. We keep a list 
-of `open issues <https://github.com/MonetDBSolutions/MonetDB/e-Python/issues>`_  and the planning for the next milestones.
+of `open issues <https://github.com/MonetDBSolutions/MonetDBe-Python/issues>`_  and the planning for the next milestones.
 
-For example, the row factory functions are not supported. They coped with the limited set of data types
-supported by SQLite, which triggers an (expensive) call back method when accessing the elements in 
-a result set. That works for a limited number of rows, but is a performance drain when you work with
+For example, a row factory is supported, but it is an (expensive) call back for every row of a result set.
+That works for a limited number of rows, but is a performance drain when you work with
 millions of rows. MonetDB/e has a much richer basic type system that includes e.g. the temporals, UUIDS, JSON ond DECIMAL out of the box.
 Likewise, transaction management in MonetDB/e is based on `MVCC <https://www.monetdb.org/blog/optimistic-concurrency-control>`_
 without explicit levels of isolations.  The latter a remnant of the past in SQLite when systems were based on explicit locking.
@@ -62,8 +61,7 @@ Capitalizing the MonetDB server code base makes amongst others the following fea
 - Seamless integration with the programming language, e,g, dataframes/numpy.
 - Simple user control over the resources.
 - Working with :memory: databases with controlled RAM footprint.
-- Hybrid set up with concurrent ``:memory:``, local storage  and server-based storage.
-- Boosting your data analytics programs with stateful User Defined Functions.
+- Access to server-based storage with the same package.
 - Extended base types, DECIMAL, JSON, blob, uuid, boolean
 - Statistics, windowing functions, grouped sets, cube, and rollup.
 - Persistent stored modules of SQL procedures/functions
@@ -74,10 +72,10 @@ Capitalizing the MonetDB server code base makes amongst others the following fea
 Storage options
 ===============
 One of the key factors in an embedded database system is the location of the persistent data, if it needs to persist at all.  In
-MonetDB/e we opted for a simple interface based on URLs, ``:memory:``, ``/OSpath/directory``, ``file://filename?withoptions``, ``monetdb://mapi_host:port/db?withoptions``. 
+MonetDB/e we opted for a simple interface based on URLs, ``:memory:``, ``/OSpath/directory``, ``file:directory?withoptions``, ``monetdb://mapi_host:port/db?withoptions``. 
 The benefit of this approach is that one can start developing the application with an in memory only, ``:memory:``, storage and switch to
 the local directory or server version by simply changing the connection point.
-The first released implementation of MonetDB/e is limited to a single ``:memory:`` or a local directory.
+Only one ``:memory:`` database or local directory can be open at a time, see :doc:`usage`.
 
 
 Debugging and stability
@@ -102,7 +100,7 @@ There are a few caveats to the approach presented. SQLite and MonetDB/e do not a
 the SQL standard. MonetDB/e is much more strict. This may result in minor differences in error handling or even some surprises
 in the results. An overview is provided in the :ref:`Application Migration` section.
 
-REMINDER, the Python package monetdbe is a *first-release* made available from PyPi. You don’t need to install MonetDB itself.
+You don’t need to install MonetDB itself.
 Missing features and glitches can be be reported using the issue tracker of the monetdbe-python repository on Github..
 
 When to use an embedded database
@@ -129,10 +127,8 @@ cloning and sharing the database with your peers.
 MonetDB/e roadmap
 =================
 
-- MonetDB/e as proxy to a server
 - Java jar drop=in
 - Embedded version for R
 - Import of (mini)parquet and Arrow files
 - Remote query processing over multiple ``:memory:`` instances
-- Using MonetDB/e as a JDBC/ODBC endpoint
 

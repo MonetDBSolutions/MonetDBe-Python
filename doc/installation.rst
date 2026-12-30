@@ -5,63 +5,41 @@ Installation
 Binary wheel install (recommended)
 ==================================
 
-you need:
+You need:
 
- * An up-to-date Linux, OSX or Windows, running on a 64-bit Intel compatible x86 architecture
- * pip ``>= 19.3``
- * Python ``>= 3.7``
+* A recent 64-bit Linux (x86-64 or ARM), macOS (15 or newer) or Windows
+* Python ``>= 3.10``
 
-to make sure you have a recent pip first upgrade pip::
-
-    $ pip install --upgrade pip
-
-now you can install MonetDBe-Python with::
+Install MonetDBe-Python with::
 
     $ pip install monetdbe
 
-On supported platforms, this will download and install the binary wheel,
-otherwise a source compile is started.
+There are two optional features. To work with Pandas DataFrames::
+
+    $ pip install monetdbe[pandas]
+
+To connect to MonetDB servers with the same package::
+
+    $ pip install monetdbe[server]
 
 
 Source installation
 ===================
 
-To compile MonetDBe-Python from source, you need to have MonetDB installed.
-Download the latest MonetDB, or compile from source::
-
-    $ hg clone https://dev.monetdb.org/hg/MonetDB
-    $ cd MonetDB
-    $ hg checkout default   # or any other branch, for example Jul2021
-    $ mkdir build
-    $ cd build
-    $ cmake .. -DCMAKE_INSTALL_PREFIX=<monetdb_prefix> -DWITH_CRYPTO=OFF \
-                -DPY3INTEGRATION=OFF -DCMAKE_BUILD_TYPE=Release -DASSERT=OFF
-    $ make install
-
-
-Don't forget to replace ``<monetdb_prefix>`` with where you want to have MonetDB
-installed, for example ``/opt/monetdb``.
-
-Now obtain the MonetDBe-Python source code from github::
+If there is no wheel for your platform you need to compile MonetDB first. The source code of MonetDBe-Python contains a
+script that downloads the right version, applies our patches and builds it. You need a C compiler, cmake, bison, git and
+the development files of PCRE2. Those of zlib, bzip2, xz and lz4 are optional, they are used for compressed files::
 
     $ git clone https://github.com/MonetDBSolutions/MonetDBe-Python/
     $ cd MonetDBe-Python
+    $ python engine/build.py
     $ pip install .
 
+The result refers to the libraries in ``engine/install``, so don't remove these. Use the ``--prefix`` option to install
+them somewhere else.
 
-If MonetDB is not installed in the default search paths (like ``/usr/local``),
-you need to set some ``MONETDBE_INCLUDE_PATH`` and ``MONETDBE_LIBRARY_PATH`` environment
-variables to have pip find MonetDB::
+You can also use a MonetDB you already have, as long as it is version Mar2025 or newer. Without our patches some things
+will not work, see the files in ``engine/patches``. Set the ``MONETDBE_INCLUDE_PATH`` and ``MONETDBE_LIBRARY_PATH``
+environment variables to the directories where it is installed::
 
-    $ MONETDBE_INCLUDE_PATH=<monetdb_prefix>/include/ MONETDBE_LIBRARY_PATH=<monetdb_prefix>/lib pip install .
-
-By default, it is assumed you are compiling against the default branch of MonetDB.
-If this is wrong, specify the correct branch by setting the ``MONETDB_BRANCH`` environment variable
-before the ``pip install`` command above::
-
-    $ MONETDB_BRANCH=default
-
-If you set the library CFLAGS at compile time you probably also need to set ``LD_LIBRARY_PATH``
-(or DYLD_LIBRARY_PATH on OS X)::
-
-    $ LD_LIBRARY_PATH=<monetdb_prefix>/lib
+    $ MONETDBE_INCLUDE_PATH=<prefix>/include MONETDBE_LIBRARY_PATH=<prefix>/lib pip install .

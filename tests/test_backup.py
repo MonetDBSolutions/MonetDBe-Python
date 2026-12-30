@@ -1,159 +1,191 @@
-import monetdbe as monetdbe
-import unittest
+"""
+issue 6 and 98
+"""
+import tarfile
+from datetime import date
+
+import numpy as np
+import pytest
+
+import monetdbe
+
+SCRIPT = r"""
+create schema "other schema";
+create table test (i int primary key, s string, d date, b blob, x decimal(10,2), f double, j json);
+create table "other schema"."quoted ""table" ("quoted ""column" string);
+create view v as select i, s from test where s <> ';';
+create function twice(i int) returns int begin declare j int; set j = i * 2; return j; end;
+"""
+
+ROWS = [
+    (1, 'it\'s "quoted"; \\ with a\nnew line\tand a tab', date(2020, 1, 1), b'\x00\x01', None, 0.1, '{"a":"b\\"c"}'),
+    (2, None, None, None, None, None, None),
+    (3, '', date(1, 1, 1), b'', 3, -1e-300, '[1,2]'),
+    (4, 'NULL 漢字', None, None, None, None, None),
+]
 
 
-@unittest.skip("Backup functionality not supported yet")
-class BackupTests(unittest.TestCase):
-    def setUp(self):
-        cx = self.cx = monetdbe.connect(":memory:")
-        cx.execute('CREATE TABLE foo (key INTEGER)')
-        cx.executemany('INSERT INTO foo (key) VALUES (?)', [(3,), (4,)])
-        cx.commit()
-
-    def tearDown(self):
-        self.cx.close()
-
-    def verify_backup(self, bckcx):
-        result = bckcx.execute("SELECT key FROM foo ORDER BY key").fetchall()
-        self.assertEqual(result[0][0], 3)
-        self.assertEqual(result[1][0], 4)
-
-    def test_bad_target_none(self):
-        with self.assertRaises(TypeError):
-            self.cx.backup(None)
-
-    def test_bad_target_filename(self):
-        with self.assertRaises(TypeError):
-            self.cx.backup('some_file_name.db')
-
-    def test_bad_target_same_connection(self):
-        with self.assertRaises(ValueError):
-            self.cx.backup(self.cx)
-
-    def test_bad_target_closed_connection(self):
-        bck = monetdbe.connect(':memory:')
-        bck.close()
-        with self.assertRaises(monetdbe.ProgrammingError):
-            self.cx.backup(bck)
-
-    def test_bad_target_in_transaction(self):
-        bck = monetdbe.connect(':memory:')
-        bck.execute('CREATE TABLE bar (key INTEGER)')
-        bck.executemany('INSERT INTO bar (key) VALUES (?)', [(3,), (4,)])
-        with self.assertRaises(monetdbe.OperationalError) as cm:
-            self.cx.backup(bck)
-        if monetdbe.monetdbe_version_info < (3, 8, 8):
-            self.assertEqual(str(cm.exception), 'target is in transaction')
-
-    def test_keyword_only_args(self):
-        with self.assertRaises(TypeError):
-            with monetdbe.connect(':memory:') as bck:
-                self.cx.backup(bck, 1)
-
-    def test_simple(self):
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck)
-            self.verify_backup(bck)
-
-    def test_progress(self):
-        journal = []
-
-        def progress(status, remaining, total):
-            journal.append(status)
-
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, pages=1, progress=progress)
-            self.verify_backup(bck)
-
-        self.assertEqual(len(journal), 2)
-        self.assertEqual(journal[0], monetdbe.monetdbe_OK)
-        self.assertEqual(journal[1], monetdbe.monetdbe_DONE)
-
-    def test_progress_all_pages_at_once_1(self):
-        journal = []
-
-        def progress(status, remaining, total):
-            journal.append(remaining)
-
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, progress=progress)
-            self.verify_backup(bck)
-
-        self.assertEqual(len(journal), 1)
-        self.assertEqual(journal[0], 0)
-
-    def test_progress_all_pages_at_once_2(self):
-        journal = []
-
-        def progress(status, remaining, total):
-            journal.append(remaining)
-
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, pages=-1, progress=progress)
-            self.verify_backup(bck)
-
-        self.assertEqual(len(journal), 1)
-        self.assertEqual(journal[0], 0)
-
-    def test_non_callable_progress(self):
-        with self.assertRaises(TypeError) as cm:
-            with monetdbe.connect(':memory:') as bck:
-                self.cx.backup(bck, pages=1, progress='bar')
-        self.assertEqual(str(cm.exception), 'progress argument must be a callable')
-
-    def test_modifying_progress(self):
-        journal = []
-
-        def progress(status, remaining, total):
-            if not journal:
-                self.cx.execute('INSERT INTO foo (key) VALUES (?)', (remaining + 1000,))
-                self.cx.commit()
-            journal.append(remaining)
-
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, pages=1, progress=progress)
-            self.verify_backup(bck)
-
-            result = bck.execute("SELECT key FROM foo"
-                                 " WHERE key >= 1000"
-                                 " ORDER BY key").fetchall()
-            self.assertEqual(result[0][0], 1001)
-
-        self.assertEqual(len(journal), 3)
-        self.assertEqual(journal[0], 1)
-        self.assertEqual(journal[1], 1)
-        self.assertEqual(journal[2], 0)
-
-    def test_failing_progress(self):
-        def progress(status, remaining, total):
-            raise SystemError('nearly out of space')
-
-        with self.assertRaises(SystemError) as err:
-            with monetdbe.connect(':memory:') as bck:
-                self.cx.backup(bck, progress=progress)
-        self.assertEqual(str(err.exception), 'nearly out of space')
-
-    def test_database_source_name(self):
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, name='main')
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, name='temp')
-        with self.assertRaises(monetdbe.OperationalError) as cm:
-            with monetdbe.connect(':memory:') as bck:
-                self.cx.backup(bck, name='non-existing')
-        self.assertIn(
-            str(cm.exception),
-            ['SQL logic error', 'SQL logic error or missing database']
-        )
-
-        self.cx.execute("ATTACH DATABASE ':memory:' AS attached_db")
-        self.cx.execute('CREATE TABLE attached_db.foo (key INTEGER)')
-        self.cx.executemany('INSERT INTO attached_db.foo (key) VALUES (?)', [(3,), (4,)])
-        self.cx.commit()
-        with monetdbe.connect(':memory:') as bck:
-            self.cx.backup(bck, name='attached_db')
-            self.verify_backup(bck)
+def fill(con):
+    con.executescript(SCRIPT)
+    con.executemany("insert into test values (?, ?, ?, ?, ?, ?, ?)", ROWS)
+    con.execute('insert into "other schema"."quoted ""table" values (?)', ("x;\n;",))
+    con.commit()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def verify(con):
+    assert con.execute("select * from test order by i").fetchall() == ROWS
+    assert con.execute('select * from "other schema"."quoted ""table"').fetchall() == [("x;\n;",)]
+    assert con.execute("select i, twice(i) from v order by i").fetchall() == [(1, 2), (3, 6), (4, 8)]
+
+
+@pytest.mark.parametrize('on_disk', [False, True])
+def test_backup_and_restore(tmp_path, on_disk):
+    path = tmp_path / 'backup.sql'
+    with monetdbe.connect(tmp_path / 'original' if on_disk else None) as con:
+        fill(con)
+        con.backup(path)
+        assert not con.in_transaction
+        verify(con)
+    with monetdbe.connect(tmp_path / 'restored' if on_disk else None) as con:
+        con.restore(path)
+        assert not con.in_transaction
+        verify(con)
+
+
+def test_iterdump():
+    with monetdbe.connect() as con:
+        fill(con)
+        statements = list(con.iterdump())
+    assert any(statement.startswith('CREATE TABLE "sys"."test"') for statement in statements)
+    assert any(statement.startswith('INSERT INTO "sys"."test"') for statement in statements)
+
+
+@pytest.mark.int128
+def test_all_types(tmp_path):
+    columns = {
+        'boolean': 'true', 'tinyint': '-127', 'bigint': '9223372036854775807', 'real': '0.1', 'double': '1e-300',
+        'hugeint': "cast('-170141183460469231731687303715884105727' as hugeint)", 'decimal(38,5)': '-0.00001',
+        'date': "'-5-01-02'", 'time(6)': "'01:02:03.123456'", 'time(6) with time zone': "'01:02:03.123456+03:00'",
+        'timestamp': "'2020-01-02 01:02:03.123456'",
+        'timestamp with time zone': "'2020-01-02 01:02:03.123456+03:00'",
+        'interval second': "interval '-1.05' second", 'interval day': "interval '3' day",
+        'interval month': "interval '-14' month", 'inet': "'127.0.0.1/24'", 'url': "'http://a/b?c=d'",
+        'uuid': "'6c49869d-45dc-4b00-ae55-5bd363c0c72c'", 'json': "'{}'", 'blob': "blob '0102'",
+    }
+    names = [f"c{i}" for i in range(len(columns))]
+    query = f"select {', '.join(f'cast({name} as string)' for name in names)} from test"
+    with monetdbe.connect() as con:
+        con.execute(f"create table test ({', '.join(' '.join(item) for item in zip(names, columns))})")
+        con.execute(f"insert into test values ({', '.join(columns.values())})")
+        con.execute(f"insert into test values ({', '.join(['null'] * len(columns))})")
+        con.commit()
+        expected = con.execute(query).fetchall()
+        con.rollback()
+        con.backup(tmp_path / 'backup.sql')
+    with monetdbe.connect() as con:
+        con.restore(tmp_path / 'backup.sql')
+        assert con.execute(query).fetchall() == expected
+
+
+def test_all_objects(tmp_path):
+    with monetdbe.connect(autocommit=True) as con:
+        con.executescript("""
+            create sequence sq start with 5;
+            create table parent (id int auto_increment primary key, s string unique);
+            create table child (p int references parent(id) on delete cascade, n int default next value for sq);
+            insert into parent(s) values ('a'), ('b');
+            insert into child(p) values (2);
+            comment on table child is 'it''s; a comment';
+            create index ix on child(n);
+            create merge table merged (a int);
+            create table part (a int);
+            insert into part values (7);
+            alter table merged add table part;
+            create trigger tr after insert on parent referencing new row as n for each row
+                begin atomic insert into part values (n.id); insert into part values (n.id); end;
+        """)
+        con.backup(tmp_path / 'backup.sql')
+    with monetdbe.connect(autocommit=True) as con:
+        con.restore(tmp_path / 'backup.sql')
+        con.execute("insert into parent(s) values ('c')")
+        con.execute("insert into child(p) values (3)")
+        assert con.execute("select * from child order by p").fetchall() == [(2, 5), (3, 6)]
+        assert con.execute("select a from merged order by a").fetchall() == [(3,), (3,), (7,)]
+        assert con.execute("select remark from sys.comments where remark like 'it%'").fetchall() == [("it's; a comment",)]
+        with pytest.raises(monetdbe.IntegrityError):
+            con.execute("insert into child(p) values (4)")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_restore_mclient_dump(tmp_path, newline):
+    path = tmp_path / 'backup.sql'
+    path.write_text(r"""START TRANSACTION;
+CREATE TABLE "sys"."test" (
+	"i" INTEGER,
+	"s" CHARACTER LARGE OBJECT
+);
+COPY 3 RECORDS INTO "sys"."test" FROM stdin USING DELIMITERS E'\t',E'\n','"';
+1	"a;\n\"b"
+2	NULL
+3	";"
+COMMIT;
+""", newline=newline)
+    with monetdbe.connect() as con:
+        con.restore(path)
+        assert con.execute("select * from test").fetchall() == [(1, 'a;\n"b'), (2, None), (3, ';')]
+
+
+def test_snapshot(tmp_path):
+    path = tmp_path / 'backup.tar.gz'
+    with monetdbe.connect(tmp_path / 'original') as con:
+        fill(con)
+        con.backup(path)
+        verify(con)
+    with tarfile.open(path) as archive:
+        name = archive.getnames()[0].split('/')[0]
+        archive.extractall(tmp_path / 'restored', **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+    with monetdbe.connect(tmp_path / 'restored' / name) as con:
+        verify(con)
+
+
+def test_snapshot_in_memory(tmp_path):
+    with monetdbe.connect() as con:
+        with pytest.raises(monetdbe.NotSupportedError):
+            con.backup(tmp_path / 'backup.tar')
+
+
+def test_backup_errors(tmp_path):
+    with monetdbe.connect() as con:
+        with pytest.raises(TypeError):
+            con.backup(None)
+        with pytest.raises(FileExistsError):
+            con.backup(tmp_path)
+        con.execute("create table test (i int)")
+        with pytest.raises(monetdbe.OperationalError):
+            con.backup(tmp_path / 'backup.sql')
+        with pytest.raises(monetdbe.OperationalError):
+            con.restore(tmp_path / 'backup.sql')
+    with pytest.raises(monetdbe.ProgrammingError):
+        con.backup(tmp_path / 'backup.sql')
+
+
+def test_failed_restore(tmp_path):
+    path = tmp_path / 'backup.sql'
+    path.write_text('create table test (i int);\nnonsense;\n')
+    with monetdbe.connect(autocommit=True) as con:
+        with pytest.raises(monetdbe.DatabaseError):
+            con.restore(path)
+        assert con.execute("select count(*) from tables where name = 'test'").fetchall() == [(0,)]
+
+
+def test_large_backup(tmp_path):
+    values = np.arange(100000)
+    with monetdbe.connect() as con:
+        con.cursor().create('test', {'i': values, 's': values.astype(str)})
+        con.commit()
+        con.backup(tmp_path / 'backup.sql')
+    with monetdbe.connect() as con:
+        con.restore(tmp_path / 'backup.sql')
+        result = con.execute("select * from test order by i").fetchnumpy()
+        assert (result['i'] == values).all()
+        assert (result['s'] == values.astype(str)).all()

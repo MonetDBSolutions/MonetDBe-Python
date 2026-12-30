@@ -1,0 +1,24 @@
+Fix a race between the start of a dataflow worker and the shutdown
+
+A worker that just started sets its state to RUNNING, also if stopMALdataflow() already changed it to FINISHING.
+The result is that the worker is joined and freed twice, which happens in about 1 of the 2000 shutdowns.
+
+diff --git a/monetdb5/mal/mal_dataflow.c b/monetdb5/mal/mal_dataflow.c
+index d2f4996..c9c02ed 100644
+--- a/monetdb5/mal/mal_dataflow.c
++++ b/monetdb5/mal/mal_dataflow.c
+@@ -268,7 +268,13 @@ DFLOWworker(void *T)
+ 		if (t->flag == WAITING) {
+ 			/* wait until we are allowed to start working */
+ 			MT_sema_down(&t->s);
+-			t->flag = RUNNING;
++			/* flag is shared with finish_worker(): when we are exiting it may
++			 * already be FINISHING, and overwriting that makes us add
++			 * ourselves to exited_workers so that we get freed twice */
++			MT_lock_set(&dataflowLock);
++			if (t->flag == WAITING)
++				t->flag = RUNNING;
++			MT_lock_unset(&dataflowLock);
+ 			if (ATOMIC_GET(&exiting)) {
+ 				break;
+ 			}

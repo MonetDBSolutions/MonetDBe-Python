@@ -1,0 +1,71 @@
+name: Wheels
+
+# Builds and tests the wheels of all platforms. For a release: update monetdbe/version.py and CHANGELOG.md, and push a tag
+# with the version number. The upload to PyPI waits for an approval if that is configured for the 'pypi' environment.
+on:
+  push:
+    tags: ["*"]
+  pull_request:
+    paths: [".github/workflows/wheels.yml", "engine/**", "pyproject.toml", "setup.py", "monetdbe/_cffi/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheels:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-24.04 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { name: macos-arm64, runner: macos-15 }
+          - { name: macos-x86_64, runner: macos-15-intel }
+          - { name: windows-x86_64, runner: windows-2022 }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"  # the libraries of Homebrew don't work on older versions
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the dependencies of MonetDB
+        if: runner.os == 'Windows'
+        run: |
+          choco install -y --no-progress winflexbison3
+          vcpkg install --triplet x64-windows pcre2 zlib bzip2 liblzma lz4 libiconv getopt
+      - uses: pypa/cibuildwheel@v4.4.0
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.name }}
+          path: wheelhouse/*.whl
+
+  sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run build --sdist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'MonetDBSolutions/MonetDBe-Python'
+    needs: [wheels, sdist]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -1,0 +1,141 @@
+Upgrade databases that were created by an embedded MonetDB
+
+The upgrade code expects functions and BATs that the embedded version of
+MonetDB 11.41 and earlier (the wheels of MonetDBe-Python up to 0.11) never
+created: sys.reverse, sys.fuse, the user/password BATs and the generator
+functions. Without this such a database can not be opened any more.
+
+--- a/sql/backends/monet5/sql_upgrades.c
++++ b/sql/backends/monet5/sql_upgrades.c
+@@ -1204,8 +1204,17 @@
+ 
+ 	/* 80_udf.sql (removed) */
+ 	pos += snprintf(buf + pos, bufsize - pos,
+-					"drop function sys.reverse(string) cascade;\n"
+-					"drop all function sys.fuse cascade;\n");
++					"drop function if exists sys.reverse(string) cascade;\n");
++	/* the embedded version didn't have these functions */
++	sql_subtype bte;
++	sql_find_subtype(&bte, "tinyint", 0, 0);
++	if (sql_bind_func(sql, s->base.name, "fuse", &bte, &bte, F_FUNC, true, true)) {
++		pos += snprintf(buf + pos, bufsize - pos,
++						"drop all function sys.fuse cascade;\n");
++	} else {
++		sql->session->status = 0;	/* if the function was not found clean the error */
++		sql->errstr[0] = '\0';
++	}
+ 
+ 	/* 26_sysmon.sql */
+ 	pos += snprintf(buf + pos, bufsize - pos,
+@@ -1699,18 +1708,21 @@
+ 		int endprint = (int) pos;
+ 		bat bid;
+ 		BAT *u = NULL, *p = NULL, *d = NULL;
+-		if ((bid = BBPindex("M5system_auth_user")) == 0 ||
++		/* the embedded version didn't have users, so there are no passwords to copy */
++		bool copy_passwords = !GDKembedded() || BBPindex("M5system_auth_user") != 0;
++		if (copy_passwords &&
++			((bid = BBPindex("M5system_auth_user")) == 0 ||
+ 			(u = BATdescriptor(bid)) == NULL ||
+ 			(bid = BBPindex("M5system_auth_passwd_v2")) == 0 ||
+ 			(p = BATdescriptor(bid)) == NULL ||
+ 			(bid = BBPindex("M5system_auth_deleted")) == 0 ||
+-			(d = BATdescriptor(bid)) == NULL) {
++			(d = BATdescriptor(bid)) == NULL)) {
+ 			BBPreclaim(u);
+ 			BBPreclaim(p);
+ 			BBPreclaim(d);
+ 			throw(SQL, __func__, INTERNAL_BAT_ACCESS);
+ 		}
+-		BATiter ui = bat_iterator(u);
++		BATiter ui = bat_iterator(u);	/* an empty iterator if there is no BAT */
+ 		BATiter pi = bat_iterator(p);
+ 		for (oid i = 0; i < ui.count; i++) {
+ 			if (BUNfnd(d, &i) == BUN_NONE) {
+@@ -1765,10 +1777,10 @@
+ 		bat_iterator_end(&pi);
+ 		bat authbats[4];
+ 		authbats[0] = 0;
+-		authbats[1] = u->batCacheid;
+-		authbats[2] = p->batCacheid;
+-		authbats[3] = d->batCacheid;
+-		if (err == MAL_SUCCEED &&
++		authbats[1] = u ? u->batCacheid : 0;
++		authbats[2] = p ? p->batCacheid : 0;
++		authbats[3] = d ? d->batCacheid : 0;
++		if (err == MAL_SUCCEED && copy_passwords &&
+ 			(BATmode(u, true) != GDK_SUCCEED ||
+ 			 BATmode(p, true) != GDK_SUCCEED ||
+ 			 BATmode(d, true) != GDK_SUCCEED ||
+@@ -1778,9 +1790,9 @@
+ 			 TMsubcommit_list(authbats, NULL, 4, -1) != GDK_SUCCEED)) {
+ 				fprintf(stderr, "Committing removal of old user/password BATs failed\n");
+ 		}
+-		BBPunfix(u->batCacheid);
+-		BBPunfix(p->batCacheid);
+-		BBPunfix(d->batCacheid);
++		BBPreclaim(u);
++		BBPreclaim(p);
++		BBPreclaim(d);
+ 
+ 		if (err == MAL_SUCCEED) {
+ 			sql_schema *s = mvc_bind_schema(sql, "sys");
+@@ -4121,6 +4133,58 @@
+ 			printf("Running database upgrade commands:\n%s\n", query1);
+ 			fflush(stdout);
+ 			err = SQLstatementIntern(c, query1, "update", true, false, NULL);
++			if (err == MAL_SUCCEED && GDKembedded()) {
++				/* older embedded versions came without the generator module */
++				sql_subtype tp;
++				sql_find_subtype(&tp, "int", 0, 0);
++				if (!sql_bind_func(sql, s->base.name, "generate_series", &tp, &tp, F_UNION, true, true)) {
++					sql->session->status = 0;
++					sql->errstr[0] = '\0';
++					static const char query[] =
++						"create function sys.generate_series(first tinyint, \"limit\" tinyint)\n"
++						"returns table (value tinyint)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first tinyint, \"limit\" tinyint, stepsize tinyint)\n"
++						"returns table (value tinyint)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first int, \"limit\" int)\n"
++						"returns table (value int)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first int, \"limit\" int, stepsize int)\n"
++						"returns table (value int)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first bigint, \"limit\" bigint)\n"
++						"returns table (value bigint)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first bigint, \"limit\" bigint, stepsize bigint)\n"
++						"returns table (value bigint)\n"
++						"external name generator.series;\n"
++#ifdef HAVE_HGE
++						"create function sys.generate_series(first hugeint, \"limit\" hugeint)\n"
++						"returns table (value hugeint)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first hugeint, \"limit\" hugeint, stepsize hugeint)\n"
++						"returns table (value hugeint)\n"
++						"external name generator.series;\n"
++#endif
++						"create function sys.generate_series(first real, \"limit\" real, stepsize real)\n"
++						"returns table (value real)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first double, \"limit\" double, stepsize double)\n"
++						"returns table (value double)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first decimal(10,2), \"limit\" decimal(10,2), stepsize decimal(10,2))\n"
++						"returns table (value decimal(10,2))\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first timestamp, \"limit\" timestamp, stepsize interval second)\n"
++						"returns table (value timestamp)\n"
++						"external name generator.series;\n"
++						"create function sys.generate_series(first timestamp, \"limit\" timestamp, stepsize interval day)\n"
++						"returns table (value timestamp)\n"
++						"external name generator.series;\n";
++					err = SQLstatementIntern(c, query, "update", true, false, NULL);
++				}
++			}
+ #ifdef HAVE_HGE
+ 			if (err == MAL_SUCCEED) {
+ 				sql_subtype tp;

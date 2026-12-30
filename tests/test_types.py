@@ -1,7 +1,7 @@
-# -*- coding: iso-8859-1 -*-
+# -*- coding: utf-8 -*-
 # monetdbe/test/types.py: tests for type conversion and detection
 #
-# Copyright (C) 2005 Gerhard Häring <gh@ghaering.de>
+# Copyright (C) 2005 Gerhard HÃ¤ring <gh@ghaering.de>
 #
 # This file is part of pymonetdbe.
 #
@@ -20,9 +20,9 @@
 # 2. Altered source versions must be plainly marked as such, and must not be
 #    misrepresented as being the original software.
 # 3. This notice may not be removed or altered from any source distribution.
-from datetime import datetime, timezone
 import unittest
 import zlib
+from datetime import datetime, timezone
 
 import monetdbe as monetdbe
 
@@ -38,10 +38,10 @@ class monetdbeTypeTests(unittest.TestCase):
         self.con.close()
 
     def test_String(self):
-        self.cur.execute("insert into test(s) values (?)", ("Österreich",))
+        self.cur.execute("insert into test(s) values (?)", ("Ã–sterreich",))
         self.cur.execute("select s from test")
         row = self.cur.fetchone()
-        self.assertEqual(row[0], "Österreich")
+        self.assertEqual(row[0], "Ã–sterreich")
 
     def test_SmallInt(self):
         self.cur.execute("insert into test(i) values (?)", (42,))
@@ -72,12 +72,11 @@ class monetdbeTypeTests(unittest.TestCase):
         self.assertEqual(row[0], sample)
 
     def test_UnicodeExecute(self):
-        self.cur.execute("select 'Österreich'")
+        self.cur.execute("select 'Ã–sterreich'")
         row = self.cur.fetchone()
-        self.assertEqual(row[0], "Österreich")
+        self.assertEqual(row[0], "Ã–sterreich")
 
 
-@unittest.skip("todo: implement, see issue #56")
 class DeclTypesTests(unittest.TestCase):
     class Foo:
         def __init__(self, _val):
@@ -113,7 +112,7 @@ class DeclTypesTests(unittest.TestCase):
         self.cur = self.con.cursor()
         self.cur.execute(
             # note (gijs) modifed the types here
-            "create table test(i bigint, s string, f float, b bool, u string, foo string, bin blob, n1 NUMERIC, n2 NUMERIC(5), bad blob)")
+            "create table test(i bigint, s string, f float, b bool, u string, foo inet, bin blob, n1 NUMERIC, n2 NUMERIC(5), bad blob)")
         # "create table test(i int, s str, f float, b bool, u unicode, foo foo, bin blob, n1 number, n2 number(5), bad bad)")
 
         # override float, make them always return the same number
@@ -121,18 +120,18 @@ class DeclTypesTests(unittest.TestCase):
 
         # and implement two custom ones
         monetdbe.converters["BOOL"] = lambda x: bool(int(x))
-        monetdbe.converters["FOO"] = DeclTypesTests.Foo
+        monetdbe.converters["INET"] = DeclTypesTests.Foo
         monetdbe.converters["BAD"] = DeclTypesTests.BadConform
         monetdbe.converters["WRONG"] = lambda x: "WRONG"
-        monetdbe.converters["NUMBER"] = float
+        monetdbe.converters["NUMERIC"] = float
 
     def tearDown(self):
         del monetdbe.converters["FLOAT"]
         del monetdbe.converters["BOOL"]
-        del monetdbe.converters["FOO"]
+        del monetdbe.converters["INET"]
         del monetdbe.converters["BAD"]
         del monetdbe.converters["WRONG"]
-        del monetdbe.converters["NUMBER"]
+        del monetdbe.converters["NUMERIC"]
         self.cur.close()
         self.con.close()
 
@@ -187,9 +186,8 @@ class DeclTypesTests(unittest.TestCase):
         row = self.cur.fetchone()
         self.assertEqual(row[0], val)
 
-    @unittest.skip("we don't support custom types for now")
     def test_Foo(self):
-        val = DeclTypesTests.Foo("bla")
+        val = DeclTypesTests.Foo("127.0.0.1")
         self.cur.execute("insert into test(foo) values (?)", (val,))
         self.cur.execute("select foo from test")
         row = self.cur.fetchone()
@@ -247,7 +245,6 @@ class DeclTypesTests(unittest.TestCase):
         self.assertEqual(type(value), float)
 
 
-@unittest.skip("todo: implement, see issue #56")
 class ColNamesTests(unittest.TestCase):
     def setUp(self):
         self.con = monetdbe.connect(":memory:", detect_types=monetdbe.PARSE_COLNAMES)
@@ -346,7 +343,6 @@ class CommonTableExpressionTests(unittest.TestCase):
         self.assertEqual(self.cur.description[0][0], "x")
 
 
-@unittest.skip("todo: implement, see issue #57")
 class ObjectAdaptationTests(unittest.TestCase):
     def cast(obj):
         return float(obj)
@@ -386,7 +382,6 @@ class BinaryConverterTests(unittest.TestCase):
     def tearDown(self):
         self.con.close()
 
-    @unittest.skip("note (gijs): skipping this test/functionality for now")
     def test_BinaryInputForConverter(self):
         testdata = b"abcdefg" * 10
         result = self.con.execute('select ? as "x [bin]"', (memoryview(zlib.compress(testdata)),)).fetchone()[0]

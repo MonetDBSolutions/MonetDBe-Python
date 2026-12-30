@@ -1,36 +1,56 @@
-
-from monetdbe.converters import register_adapter
-from monetdbe.monetize import PrepareProtocol
-from monetdbe.row import Row
-from monetdbe.version import monetdbe_version_info, __version__
-from monetdbe.cursors import Cursor  # type: ignore[attr-defined]
+"""
+MonetDBe - the embedded version of MonetDB
+"""
 from monetdbe.connection import Connection
-
+from monetdbe.converters import (
+    PARSE_COLNAMES,
+    PARSE_DECLTYPES,
+    PrepareProtocol,
+    adapters,
+    converters,
+    register_adapter,
+    register_converter,
+)
+from monetdbe.cursors import Cursor
 from monetdbe.dbapi2 import (
-    connect,
+    BINARY,
+    DATETIME,
+    NUMBER,
+    ROWID,
+    STRING,
+    Binary,
+    Date,
+    DateFromTicks,
+    Time,
+    TimeFromTicks,
     Timestamp,
+    TimestampFromTicks,
     apilevel,
+    connect,
     paramstyle,
     threadsafety,
-    Binary,
-    TimestampFromTicks,
-    DateFromTicks,
-    TimeFromTicks,
-    Date,
-    Time,
-
 )
-
 from monetdbe.exceptions import (
-    OperationalError,
-    Error,
-    DataError,
     DatabaseError,
+    DataError,
+    Error,
     IntegrityError,
-    InternalError,
     InterfaceError,
+    InternalError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
     StandardError,
     Warning,
-    NotSupportedError,
-    ProgrammingError
 )
+from monetdbe.row import Row
+from monetdbe.version import __version__, monetdbe_version_info
+
+__all__ = [
+    'BINARY', 'Binary', 'Connection', 'Cursor', 'DATETIME', 'DataError', 'DatabaseError', 'Date', 'DateFromTicks',
+    'Error', 'IntegrityError', 'InterfaceError', 'InternalError', 'NUMBER', 'NotSupportedError', 'OperationalError',
+    'PARSE_COLNAMES', 'PARSE_DECLTYPES', 'PrepareProtocol', 'ProgrammingError', 'ROWID', 'Row', 'STRING',
+    'StandardError', 'Time', 'TimeFromTicks', 'Timestamp', 'TimestampFromTicks', 'Warning', '__version__', 'adapters',
+    'apilevel', 'connect', 'converters', 'monetdbe_version_info', 'paramstyle', 'register_adapter',
+    'register_converter', 'threadsafety',
+]

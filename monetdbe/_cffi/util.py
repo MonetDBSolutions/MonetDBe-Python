@@ -1,34 +1,19 @@
-
-from typing import Dict
-from logging import getLogger
 from pprint import pprint
+from typing import Any
 
-_logger = getLogger(__file__)
 
-
-def get_info() -> Dict:
+def get_info() -> dict[str, Any]:
     """
     Fetch some MonetDBe specific properties
     """
-    from monetdbe import connect
+    from monetdbe import __version__, connect
     from monetdbe._cffi.internal import version
 
-    from_monetdb = connect().execute("select * from env()").fetchall()
+    with connect() as con:
+        environment = dict(con.execute("select name, value from env()").fetchall())
 
-    try:
-        from monetdbe._cffi.branch import monetdb_branch
-    except ImportError as e:
-        _logger.error(f"can't import branch file: {e}")
-        monetdb_branch = "not set"
-
-    try:
-        version_ = version()
-    except Exception as e:
-        _logger.error(f"can't call monetdb version() function: {e}")
-        version_ = "not set"
-
-    return {"from_monetdb": from_monetdb, "monetdb_branch": monetdb_branch, "version": version_}
+    return {"monetdbe_python": __version__, "monetdbe": version(), "environment": environment}
 
 
-def print_info():
+def print_info() -> None:
     pprint(get_info())

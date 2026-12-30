@@ -1,0 +1,16 @@
+Don't print the SQL commands used to upgrade a database if we are embedded in another program
+
+diff --git a/sql/backends/monet5/sql_upgrades.c b/sql/backends/monet5/sql_upgrades.c
+index 8b211d2..2209f18 100644
+--- a/sql/backends/monet5/sql_upgrades.c
++++ b/sql/backends/monet5/sql_upgrades.c
+@@ -26,6 +26,9 @@
+ 
+ #include "mal_authorize.h"
+ 
++/* The embedded version shares the console with the application, which doesn't expect any output there. */
++#define printf(...) (GDKembedded() ? 0 : printf(__VA_ARGS__))
++
+ /* this function can be used to recreate the system tables (types,
+  * functions, args) when internal types and/or functions have changed
+  * (i.e. the ones in sql_types.c) */

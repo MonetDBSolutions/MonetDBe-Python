@@ -23,11 +23,12 @@
 # 3. This notice may not be removed or altered from any source distribution.
 
 import unittest
+from collections.abc import Sequence
+
+from monetdbe import connect
 from monetdbe.connection import Connection
 from monetdbe.cursors import Cursor  # type: ignore[attr-defined]
 from monetdbe.row import Row
-from monetdbe import connect
-from collections.abc import Sequence
 
 
 class MyConnection(Connection):
@@ -140,7 +141,6 @@ class RowFactoryTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             row[2 ** 1000]
 
-    @unittest.skip("issue #99")
     def test_monetdbeRowIndexUnicode(self):
         self.con.row_factory = Row
         row = self.con.execute("select 1 as \xff").fetchone()
